@@ -42,8 +42,8 @@ wrangler login
 **1. 克隆项目**
 
 ```bash
-git clone https://github.com/0x5c0f/universal-mirror-proxy.git
-cd universal-mirror-proxy
+git clone https://github.com/0x5c0f/universal-proxy-worker.git
+cd universal-proxy-worker
 ```
 
 **2. 初始化配置文件**
