@@ -1,0 +1,391 @@
+/**
+ * 回归测试：用 mock 上游驱动真实的 worker 代码，验证
+ *   故障转移 / 上游冷却 / manifest 缓存 / stale-if-error / token 自管理 / blob 单跳 302
+ * 全部离线运行，不依赖任何真实上游，结果确定性。
+ *
+ * 运行：node test/mirror-failover.test.mjs
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import assert from "node:assert/strict";
+
+const SRC = new URL("../universal-proxy-worker.js", import.meta.url).pathname;
+// 复制到临时目录：ESM 不能用同一路径重复加载，用 ?v=N 附带查询串来重置模块内的内存状态
+const MOD = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mirror-test-")), "worker-under-test.mjs");
+fs.copyFileSync(SRC, MOD);
+
+// ── 内存版 Cache API（记录存储的响应，并支持“手动变旧”）──
+const cacheStore = new Map();
+globalThis.caches = {
+  default: {
+    async match(key) {
+      const e = cacheStore.get(key.url);
+      if (!e) return null;
+      return new Response(e.body.slice(0), { status: e.status, headers: new Headers(e.headers) });
+    },
+    async put(key, resp) {
+      cacheStore.set(key.url, { status: resp.status, headers: [...resp.headers], body: await resp.clone().arrayBuffer() });
+    },
+  },
+};
+function ageCacheEntries(seconds) {
+  for (const [k, e] of cacheStore) {
+    const h = new Headers(e.headers);
+    h.set("x-mirror-stored-at", String(Date.now() - seconds * 1000));
+    cacheStore.set(k, { ...e, headers: [...h] });
+  }
+}
+function reset() { calls = []; cacheStore.clear(); modes = {}; }
+
+// ── mock 上游 ──
+let calls = [];
+let modes = {}; // host → "ratelimited" | "servererror" | "neterror" | "normal"
+const MANIFEST = JSON.stringify({
+  schemaVersion: 2,
+  mediaType: "application/vnd.oci.image.index.v1+json",
+  manifests: [{ digest: "sha256:aaaa", platform: { os: "linux", architecture: "amd64" } }],
+});
+
+const json = (body, status = 200, headers = {}) =>
+  new Response(body, { status, headers: { "Content-Type": "application/json", ...headers } });
+
+const CHALLENGES = {
+  "registry-1.docker.io": 'Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/nginx:pull"',
+  "docker.m.daocloud.io": 'Bearer realm="https://m.daocloud.io/auth/token",service="docker.m.daocloud.io",scope="repository:library/nginx:pull"',
+  "docker.1ms.run": 'Bearer realm="https://docker.1ms.run/openapi/v1/auth/token", service="docker.1ms.run", scope="repository:library/nginx:pull"',
+};
+const VALID_TOKEN = {
+  "registry-1.docker.io": "Bearer tok-dockerhub",
+  "docker.m.daocloud.io": "Bearer tok-daocloud",
+  "docker.1ms.run": "Bearer tok-1ms",
+};
+const CDN = {
+  "registry-1.docker.io": "https://production.cloudfront.docker.com/blob",
+  "docker.m.daocloud.io": "https://image-mirror.r2.daocloud.vip/data?sig=abc",
+  "docker.1ms.run": "https://1ms-cdn.example.com/blob",
+};
+
+// 三个 registry 上游行为一致（token 值 / CDN 地址不同）
+function registryResponse(host, url, headers, init) {
+  if (!CHALLENGES[host]) return new Response("unexpected host " + host, { status: 500 });
+  const auth = headers.get("Authorization");
+  if (!auth) return json("unauthorized", 401, { "WWW-Authenticate": CHALLENGES[host] });
+  if (auth !== VALID_TOKEN[host]) return json("bad token", 401, { "WWW-Authenticate": CHALLENGES[host] });
+  if (url.includes("/blobs/")) {
+    // 模拟运行时行为：redirect:manual 时把 307 交给调用方，follow 时返回最终内容
+    if (init.redirect === "manual") return new Response(null, { status: 307, headers: { Location: CDN[host] } });
+    return new Response("BLOBDATA", { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+  }
+  return new Response(MANIFEST, {
+    status: 200,
+    headers: { "Content-Type": "application/vnd.oci.image.index.v1+json", "Docker-Content-Digest": "sha256:" + host },
+  });
+}
+
+globalThis.fetch = async (input, init = {}) => {
+  const url = typeof input === "string" ? input : input.url;
+  const headers = new Headers(init.headers || {});
+  const host = new URL(url).host;
+  calls.push({ host, url, method: init.method || "GET", auth: headers.get("Authorization"), range: headers.get("Range"), acceptEncoding: headers.get("Accept-Encoding") });
+  const mode = modes[host] || "normal";
+
+  if (mode === "ratelimited") {
+    return json(JSON.stringify({ errors: [{ code: "TOOMANYREQUESTS", message: "You have reached your unauthenticated pull rate limit." }] }), 429, {
+      "ratelimit-limit": "100;w=3600",
+      "ratelimit-remaining": "0;w=3600",
+      "docker-ratelimit-source": "2a06:98c0:3600::",
+    });
+  }
+  if (mode === "servererror") return json("upstream boom", 503);
+  if (mode === "neterror") throw new TypeError("Network connection lost");
+
+  switch (host) {
+    case "auth.docker.io":
+      return json(JSON.stringify({ token: "tok-dockerhub", expires_in: 300 }), 200, { "Set-Cookie": "__cf_bm=xyz; Domain=auth.docker.io" });
+    case "m.daocloud.io":
+      return json(JSON.stringify({ token: "tok-daocloud", expires_in: 300 }));
+    case "registry.npmjs.org":
+      return json(JSON.stringify({ name: "x", dist: { tarball: "https://registry.npmjs.org/x/-/x-1.0.0.tgz" } }), 200, { "Content-Length": "999", ETag: '"abc"', "Content-Encoding": "identity" });
+    case "docker.1ms.run": {
+      if (url.includes("/openapi/v1/auth/token")) return json(JSON.stringify({ token: "tok-1ms", expires_in: 300 }));
+      return registryResponse(host, url, headers, init);
+    }
+    case "pypi.org":
+      return new Response('<html><a href="https://files.pythonhosted.org/packages/x.whl">x</a></html>', { status: 200, headers: { "Content-Type": "text/html", "Content-Length": "999" } });
+    default:
+      return registryResponse(host, url, headers, init);
+  }
+};
+
+// ── 测试脚手架 ──
+let worker = null;
+let modSeq = 0;
+function ctx() { const p = []; return { waitUntil: (x) => p.push(x), _p: p }; }
+async function req(path, init = {}, host = "docker.51ac.cc", extraEnv = {}) {
+  const c = ctx();
+  const resp = await worker.fetch(new Request("https://" + host + path, init), { MIRROR_STATS: null, ...extraEnv }, c);
+  await Promise.allSettled(c._p);
+  return resp;
+}
+const ACC = "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json";
+
+let passed = 0, failed = 0;
+async function test(name, fn) {
+  modSeq++;
+  worker = (await import(`${MOD}?v=${modSeq}`)).default; // 每个用例重新加载模块，顺带重置内存里的冷却/token 状态
+  reset();
+  try { await fn(); console.log(`  ✅ ${name}`); passed++; }
+  catch (e) { console.error(`  ❌ ${name}\n     ${e.message}`); failed++; }
+}
+
+console.log("\n【Docker Hub 限流后的故障转移】");
+await test("primary 429 → 自动切 daocloud，200 且标记上游", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  const r = await req("/v2/library/nginx/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-mirror-upstream"), "daocloud");
+  assert.equal(r.headers.get("x-mirror-cache"), "MISS");
+  assert.equal(r.headers.get("docker-content-digest"), "sha256:docker.m.daocloud.io");
+  assert.equal(r.headers.get("x-mirror-ratelimited"), "dockerhub", "故障转移后仍要暴露限流来源，便于统计");
+  assert.equal(calls[0].host, "registry-1.docker.io", "应先尝试 primary");
+  assert.ok(calls.some((c) => c.host === "docker.m.daocloud.io" && c.auth === "Bearer tok-daocloud"), "应带上自己申请的 token");
+  assert.ok(calls.some((c) => c.host === "m.daocloud.io"), "应自己申请镜像上游 token");
+});
+
+await test("primary 网络不可达 → 切到下一个上游（不是首个可用就放弃）", async () => {
+  modes["registry-1.docker.io"] = "neterror";
+  const r = await req("/v2/library/nginx/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-mirror-upstream"), "daocloud");
+});
+
+await test("daocloud 5xx → 继续切到 1ms（1ms 的 token 端点带路径前缀也能走通）", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  modes["docker.m.daocloud.io"] = "servererror";
+  const r = await req("/v2/library/nginx/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-mirror-upstream"), "1ms");
+  assert.ok(calls.some((c) => c.host === "docker.1ms.run" && c.auth === "Bearer tok-1ms"), "1ms 应带上自己申请的 token");
+  assert.ok(calls.some((c) => c.url.includes("openapi/v1/auth/token")), "应命中 1ms 带路径前缀的 token 端点");
+});
+
+await test("被限流的上游进入冷却期，后续请求直接跳过", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  await req("/v2/library/redis/manifests/latest", { headers: { Accept: ACC } });
+  const before = calls.length;
+  await req("/v2/library/rabbitmq/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(calls.slice(before).filter((c) => c.host === "registry-1.docker.io").length, 0, "冷却期内不该再打 primary");
+});
+
+await test("冷却状态跨 isolate 共享（新 isolate 不会重复撞 429）", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  const r1 = await req("/v2/library/aaa/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r1.headers.get("x-mirror-ratelimited"), "dockerhub");
+  // 模拟请求落到另一个 isolate：重新加载模块（进程内冷却清空），共享缓存里的冷却标记仍在
+  modSeq++;
+  worker = (await import(`${MOD}?v=${modSeq}`)).default;
+  const before = calls.length;
+  const r2 = await req("/v2/library/bbb/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r2.status, 200);
+  assert.equal(calls.slice(before).filter((c) => c.host === "registry-1.docker.io").length, 0, "新 isolate 也应跳过冷却中的上游");
+  assert.equal(r2.headers.get("x-mirror-ratelimited"), null);
+});
+
+await test("全部上游 429 且无缓存 → 透传 429 + 说明原因", async () => {
+  for (const h of Object.keys(CHALLENGES)) modes[h] = "ratelimited";
+  const r = await req("/v2/library/alpine/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 429);
+  assert.equal(r.headers.get("x-mirror-error"), "all-upstreams-failed");
+  assert.match(r.headers.get("x-mirror-cooldown") || "", /dockerhub:600s/);
+  assert.equal(r.headers.get("ratelimit-remaining"), "0;w=3600", "上游限流头要保留，方便排查");
+  assert.equal(r.headers.get("x-mirror-ratelimited"), "dockerhub,daocloud,1ms", "要记录是哪些上游限流了我们");
+  assert.match(await r.text(), /TOOMANYREQUESTS/);
+});
+
+await test("全部上游不可达 → 502", async () => {
+  for (const h of Object.keys(CHALLENGES)) modes[h] = "neterror";
+  const r = await req("/v2/library/alpine/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 502);
+});
+
+console.log("\n【manifest 边缘缓存 / stale-if-error】");
+await test("重复请求同一 tag → HIT 且零回源", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  const r1 = await req("/v2/library/busybox/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r1.status, 200);
+  const after1 = calls.length;
+  const r2 = await req("/v2/library/busybox/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r2.headers.get("x-mirror-cache"), "HIT");
+  assert.equal(r2.headers.get("x-mirror-ratelimited"), null, "缓存命中不应接触上游，也就没有限流");
+  assert.equal(r2.headers.get("cache-control"), "public, max-age=300", "不能把 7 天存储期泄漏给客户端");
+  assert.equal(calls.length, after1, "HIT 不应产生任何上游请求");
+  assert.equal(await r2.text(), MANIFEST);
+});
+
+await test("digest 寻址永不回源（内容不可变）", async () => {
+  const p = "/v2/library/busybox/manifests/sha256:feedface";
+  await req(p, { headers: { Accept: ACC } });
+  ageCacheEntries(90 * 86400);
+  const before = calls.length;
+  const r = await req(p, { headers: { Accept: ACC } });
+  assert.equal(r.headers.get("x-mirror-cache"), "HIT", "digest manifest 过期也应直接用缓存");
+  assert.equal(calls.length, before);
+});
+
+await test("Accept 变体互不污染", async () => {
+  await req("/v2/library/busybox/manifests/latest", { headers: { Accept: "application/vnd.oci.image.index.v1+json" } });
+  const before = calls.length;
+  const r = await req("/v2/library/busybox/manifests/latest", { headers: { Accept: "application/vnd.docker.distribution.manifest.v2+json" } });
+  assert.equal(r.headers.get("x-mirror-cache"), "MISS");
+  assert.ok(calls.length > before);
+  const r2 = await req("/v2/library/busybox/manifests/latest", { headers: { Accept: "application/vnd.oci.image.index.v1+json" } });
+  assert.equal(r2.headers.get("x-mirror-cache"), "HIT");
+});
+
+await test("Accept 顺序不同但语义相同 → 命中同一缓存", async () => {
+  await req("/v2/library/busybox/manifests/latest", { headers: { Accept: "a/b, c/d" } });
+  const r = await req("/v2/library/busybox/manifests/latest", { headers: { Accept: "c/d ,a/b" } });
+  assert.equal(r.headers.get("x-mirror-cache"), "HIT", "Accept 应做规范化");
+});
+
+await test("tag 过期 + 全上游限流 → 用旧缓存兜底(STALE)", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  await req("/v2/library/nginx/manifests/1.25", { headers: { Accept: ACC } });
+  ageCacheEntries(3600);
+  modes["docker.m.daocloud.io"] = "ratelimited";
+  modes["docker.1ms.run"] = "ratelimited";
+  const r = await req("/v2/library/nginx/manifests/1.25", { headers: { Accept: ACC } });
+  assert.equal(r.status, 200, "应拿到旧缓存而不是 429");
+  assert.equal(r.headers.get("x-mirror-cache"), "STALE");
+  assert.equal(await r.text(), MANIFEST);
+});
+
+await test("tag 过期 + 上游可用 → 回源拿新的（不能用旧缓存糊弄）", async () => {
+  await req("/v2/library/nginx/manifests/1.27", { headers: { Accept: ACC } });
+  ageCacheEntries(3600);
+  const r = await req("/v2/library/nginx/manifests/1.27", { headers: { Accept: ACC } });
+  assert.equal(r.headers.get("x-mirror-cache"), "MISS", "新鲜度过期且上游可用时应回源");
+});
+
+await test("带 Authorization 的请求不写缓存，且客户端 token 不被转发给镜像上游", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  const r = await req("/v2/library/private/manifests/latest", { headers: { Accept: ACC, Authorization: "Bearer user-token" } });
+  assert.equal(r.status, 200);
+  const manifestEntries = [...cacheStore.keys()].filter((k) => k.includes("manifest.cache.internal"));
+  assert.equal(manifestEntries.length, 0, "带认证的请求不应产生 manifest 缓存条目");
+  const mirrorCalls = calls.filter((c) => c.host === "docker.m.daocloud.io");
+  assert.ok(!mirrorCalls.some((c) => c.auth === "Bearer user-token"), "客户端的私库 token 不能转发给镜像上游");
+  assert.ok(mirrorCalls.some((c) => c.auth === "Bearer tok-daocloud"));
+});
+
+await test("客户端 token 有效时优先用客户端的（支持 docker login 私库）", async () => {
+  const r = await req("/v2/library/private/manifests/latest", { headers: { Accept: ACC, Authorization: "Bearer tok-dockerhub" } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-mirror-upstream"), "dockerhub");
+  const toPrimary = calls.find((c) => c.host === "registry-1.docker.io");
+  assert.equal(toPrimary.auth, "Bearer tok-dockerhub");
+});
+
+console.log("\n【blob 路径】");
+await test("blob → 单跳 302 到 CDN", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  const r = await req("/v2/library/nginx/blobs/sha256:6310eb16bf4251731feab01e8f633bf5e2d75a657ccad97f420b1f83cce457be");
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.get("Location"), CDN["docker.m.daocloud.io"]);
+  assert.equal(calls.filter((c) => c.host === "docker.m.daocloud.io").length, 2, "1 次 401 + 1 次带 token，无多余 HEAD 子请求");
+});
+
+await test("Range 头透传给上游（断点续传）", async () => {
+  const r = await req("/v2/library/nginx/blobs/sha256:deadbeef", { headers: { Range: "bytes=100-200" } });
+  assert.equal(r.status, 302);
+  const up = calls.find((c) => c.host === "registry-1.docker.io" && c.auth);
+  assert.equal(up.range, "bytes=100-200");
+});
+
+await test("PROXY_BLOBS=true 时改为 Worker 流式中转（不 302）", async () => {
+  const r = await req("/v2/library/nginx/blobs/sha256:deadbeef", {}, "docker.51ac.cc", { PROXY_BLOBS: "true" });
+  assert.equal(r.status, 200, "中转模式应把内容透传回来");
+  assert.equal(r.headers.get("Location"), null, "不应再返回 302");
+  assert.equal(await r.text(), "BLOBDATA");
+});
+
+console.log("\n【token 流程】");
+await test("/token 代理到 primary 的 token 端点", async () => {
+  const r = await req("/token?service=registry.docker.io&scope=repository:library/nginx:pull");
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).token, "tok-dockerhub");
+  assert.equal(calls[0].host, "auth.docker.io");
+});
+
+await test("/token 注入 Docker Hub 账号（Basic）并剥离上游 cookie", async () => {
+  const r = await req("/token?service=registry.docker.io&scope=repository:library/nginx:pull", {}, "docker.51ac.cc", {
+    DOCKERHUB_USERNAME: "u",
+    DOCKERHUB_TOKEN: "p",
+  });
+  assert.equal(r.status, 200);
+  assert.equal(calls[0].auth, "Basic " + Buffer.from("u:p").toString("base64"));
+  assert.equal(r.headers.get("set-cookie"), null, "上游 cookie 不能透传");
+});
+
+await test("401 → 自己申请 token 重试（客户端未带 token）", async () => {
+  const r = await req("/v2/library/nginx/manifests/sha256:feedface");
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-mirror-upstream"), "dockerhub");
+  const toPrimary = calls.filter((c) => c.host === "registry-1.docker.io");
+  assert.equal(toPrimary[0].auth, null, "第一次不带 token");
+  assert.equal(toPrimary[1].auth, "Bearer tok-dockerhub", "401 后应带上自己申请的 token 重试");
+  assert.ok(calls.some((c) => c.host === "auth.docker.io"));
+});
+
+console.log("\n【/api/diag】");
+await test("diag 返回各上游状态 + 限流头", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  const r = await req("/api/diag");
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(j.upstreams.length, 3);
+  const dh = j.upstreams.find((u) => u.upstream === "dockerhub");
+  assert.equal(dh.status, 429);
+  assert.equal(dh.ratelimit["docker-ratelimit-source"], "2a06:98c0:3600::");
+  assert.equal(j.upstreams.find((u) => u.upstream === "daocloud").ok, true);
+});
+
+console.log("\n【npm / PyPI】");
+await test("npm 元数据改写 tarball 域名，且丢掉失效的 Content-Length/ETag", async () => {
+  const r = await req("/x", {}, "npm.51ac.cc");
+  const body = await r.text();
+  assert.ok(body.includes("npm.51ac.cc"), "tarball URL 应改写到本站");
+  assert.equal(r.headers.get("content-length"), null, "改写后长度已变，必须丢弃");
+  assert.equal(r.headers.get("etag"), null);
+});
+
+await test("npm 元数据二次请求命中缓存", async () => {
+  await req("/x", {}, "npm.51ac.cc");
+  const before = calls.length;
+  const r = await req("/x", {}, "npm.51ac.cc");
+  assert.equal(r.headers.get("x-mirror-cache"), "HIT");
+  assert.equal(calls.length, before);
+});
+
+await test("PyPI simple 页面改写下载链接", async () => {
+  const r = await req("/simple/x/", {}, "pypi.51ac.cc");
+  const body = await r.text();
+  assert.ok(body.includes("pypi.51ac.cc"), "下载链接应改写到本站");
+});
+
+console.log("\n【路由 / 其它】");
+await test("/v2/ 探活：401 且 realm 被改写回自己的 /token", async () => {
+  const r = await req("/v2/");
+  assert.equal(r.status, 401);
+  assert.equal(r.headers.get("www-authenticate"), 'Bearer realm="https://docker.51ac.cc/token",service="registry.docker.io",scope="repository:library/nginx:pull"');
+});
+
+await test("robots.txt 禁止收录", async () => {
+  const r = await req("/robots.txt");
+  assert.equal(r.status, 200);
+  assert.match(await r.text(), /Disallow: \//);
+});
+
+console.log(`\n结果：${passed} 通过 / ${failed} 失败\n`);
+process.exit(failed ? 1 : 0);

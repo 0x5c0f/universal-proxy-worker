@@ -15,6 +15,10 @@ workers_dev = true
 # ── 免费计划限制（不可配置，仅供参考）───────────────────
 # 每日请求：100,000 次 / CPU 时间：10ms / 内存：128MB
 # KV 读写：100,000 次读 / 1,000 次写 / 1GB 存储
+#
+# 注意：Workers 的出口 IP 是全体 CF 用户共享的，Docker Hub 会按源 IP 限流
+# 匿名 pull 100 次/小时，这个配额常年被其他 CF 用户打光（必现 429）。
+# 本 Worker 用“多上游故障转移 + manifest 边缘缓存 + 可选账号提额”应对，详见 README。
 # ────────────────────────────────────────────────────────
 
 [observability]
@@ -22,6 +26,20 @@ enabled = true
 
 [vars]
 ENABLE_LOGS = "true"
+
+# 可选：Docker Hub 上游顺序覆盖（逗号分隔，支持 name 或 host）
+# 默认：registry-1.docker.io → docker.m.daocloud.io → docker.1ms.run
+# 被 429/5xx 的上游会自动进冷却期跳过，无需手动摘除。
+# DOCKERHUB_UPSTREAMS = "docker.m.daocloud.io,registry-1.docker.io"
+
+# 可选：blob（镜像层）也经 Worker 中转，默认 false（302 让客户端直连 CDN，更省 CPU）
+# PROXY_BLOBS = "false"
+
+# ── 可选但强烈建议：Docker Hub 账号（提升到 200 次/6h，按账号计）──
+# 凭证必须用 secret 存，不要写进本文件：
+#   wrangler secret put DOCKERHUB_USERNAME
+#   wrangler secret put DOCKERHUB_TOKEN      # Access Token，不是登录密码
+# Token 生成：https://hub.docker.com/settings/security → New Access Token
 
 # ── 自定义域名路由（替换为你自己的域名）────────────────
 # 需要：域名托管在 Cloudflare + 对应子域名 CNAME 开启橙云代理

@@ -52,7 +52,39 @@ const REGISTRY_CONFIGS = {
       auth:     "https://auth.docker.io",
       authService: "registry.docker.io",
     },
-    redirectBlobs: false,
+    // ── 上游故障转移链（按顺序尝试，失败的上游进冷却期自动跳过）─────
+    // 为什么必须有：Cloudflare Workers 的出口 IP 是全体 CF 用户共享的
+    // （Docker Hub 返回的 docker-ratelimit-source 常见值就是 2a06:98c0:3600::），
+    // 匿名 pull 额度 100 次/小时按源 IP 计，这个配额常年被别人打光，
+    // 所以直连 registry-1.docker.io 大概率永远是 429 TOOMANYREQUESTS。
+    //
+    // 可用环境变量覆盖顺序（逗号分隔的 host 或 name），例如只想用官方：
+    //   DOCKERHUB_UPSTREAMS = "registry-1.docker.io"
+    upstreams: [
+      {
+        name: "dockerhub",
+        registry: "https://registry-1.docker.io",
+        tokenUrl: "https://auth.docker.io/token",
+        service:  "registry.docker.io",
+        primary:  true,  // 客户端拿到的 token 只对这个上游有效
+        envAuth:  true,  // 配 DOCKERHUB_USERNAME/DOCKERHUB_TOKEN 可提额到 200 次/6h（按账号计）
+      },
+      {
+        name: "daocloud",
+        registry: "https://docker.m.daocloud.io",
+        tokenUrl: "https://m.daocloud.io/auth/token",
+        service:  "docker.m.daocloud.io",
+      },
+      {
+        name: "1ms",
+        registry: "https://docker.1ms.run",
+        tokenUrl: "https://docker.1ms.run/openapi/v1/auth/token",
+        service:  "docker.1ms.run",
+      },
+    ],
+    // blob（镜像层）默认 302 让 Docker 客户端直连上游 CDN，最省 CPU
+    // 客户端访问不了上游 CDN（例如 CloudFront 被墙）时改成 true，由 Worker 流式中转
+    proxyBlobs: false,
   },
 
   // ── GitHub Container Registry ───────────────────────
@@ -67,7 +99,12 @@ const REGISTRY_CONFIGS = {
       auth:     "https://ghcr.io",
       authService: "ghcr.io",
     },
-    redirectBlobs: false,
+    upstreams: [
+      { name: "ghcr", registry: "https://ghcr.io", tokenUrl: "https://ghcr.io/token", service: "ghcr.io", primary: true },
+    ],
+    // blob（镜像层）默认 302 让 Docker 客户端直连上游 CDN，最省 CPU
+    // 客户端访问不了上游 CDN（例如 CloudFront 被墙）时改成 true，由 Worker 流式中转
+    proxyBlobs: false,
   },
 
   // ── Google Container Registry ───────────────────────
@@ -81,7 +118,14 @@ const REGISTRY_CONFIGS = {
       auth:     "https://gcr.io",
       authService: "gcr.io",
     },
-    redirectBlobs: false,
+    // 注意 gcr 的 token 端点在 /v2/token（不是 /token）；tokenUrl 写错也没关系，
+    // Worker 会回退到解析上游 401 里的 WWW-Authenticate challenge 动态发现。
+    upstreams: [
+      { name: "gcr", registry: "https://gcr.io", tokenUrl: "https://gcr.io/v2/token", service: "gcr.io", primary: true },
+    ],
+    // blob（镜像层）默认 302 让 Docker 客户端直连上游 CDN，最省 CPU
+    // 客户端访问不了上游 CDN（例如 CloudFront 被墙）时改成 true，由 Worker 流式中转
+    proxyBlobs: false,
   },
 
   // ── Google Artifact Registry ────────────────────────
@@ -95,7 +139,12 @@ const REGISTRY_CONFIGS = {
       auth:     "https://us-docker.pkg.dev",
       authService: "us-docker.pkg.dev",
     },
-    redirectBlobs: false,
+    upstreams: [
+      { name: "gar", registry: "https://us-docker.pkg.dev", tokenUrl: "https://us-docker.pkg.dev/v2/token", service: "us-docker.pkg.dev", primary: true },
+    ],
+    // blob（镜像层）默认 302 让 Docker 客户端直连上游 CDN，最省 CPU
+    // 客户端访问不了上游 CDN（例如 CloudFront 被墙）时改成 true，由 Worker 流式中转
+    proxyBlobs: false,
   },
 
   // ── Quay.io ─────────────────────────────────────────
@@ -109,7 +158,12 @@ const REGISTRY_CONFIGS = {
       auth:     "https://quay.io",
       authService: "quay.io",
     },
-    redirectBlobs: false,
+    upstreams: [
+      { name: "quay", registry: "https://quay.io", tokenUrl: "https://quay.io/v2/auth/token", service: "quay.io", primary: true },
+    ],
+    // blob（镜像层）默认 302 让 Docker 客户端直连上游 CDN，最省 CPU
+    // 客户端访问不了上游 CDN（例如 CloudFront 被墙）时改成 true，由 Worker 流式中转
+    proxyBlobs: false,
   },
 
   // ── npm Registry ─────────────────────────────────────
@@ -165,6 +219,22 @@ const CONFIG = {
   enableLogs: true,
   // 首页展示使用说明
   showHomePage: true,
+
+  // ── Docker manifest 边缘缓存 ────────────────────────
+  // 被 Docker Hub 限流的是 manifest 请求（blob 不计入 pull 额度），
+  // 所以把 manifest 缓存住是性价比最高的一招：重复 pull 同一个 tag/digest
+  // 完全不回源，上游是 429 也照样能拉。
+  manifestTagFreshSec: 300,               // tag manifest 的新鲜期，过期才回源校验
+  manifestDigestStoreSec: 60 * 60 * 24 * 30, // digest 内容不可变，存 30 天
+  manifestTagStoreSec: 60 * 60 * 24 * 7,  // tag 存 7 天，用于限流时兜底(stale-if-error)
+
+  // ── npm / PyPI 元数据缓存（tarball、包文件不缓存）──
+  metadataFreshSec: 300,
+  metadataStoreSec: 60 * 60 * 24 * 7,
+
+  // ── 统计落盘 ────────────────────────────────────────
+  // 免费 KV 写额度 1000 次/天，内存聚合后批量写，避免被高频事件打满
+  statsFlushIntervalMs: 15000,
 };
 
 // ═══════════════════════════════════════════════════════
@@ -172,63 +242,132 @@ const CONFIG = {
 // ═══════════════════════════════════════════════════════
 
 // ═══════════════════════════════════════════════════════
-// 统计写入：用 ctx.waitUntil 异步批量写 KV，不阻塞响应
-// KV 写额度 1000次/天，manifest 事件才写（每次 pull 约触发 1 次）
+// 统计写入：内存聚合 + 定期批量落 KV，不阻塞响应
+//
+// 为什么不直接一个事件写一次 KV：免费额度只有 1000 写/天，
+// 旧实现每次 manifest 事件要读写 2 个 key（daily + image），
+// 500 次拉取就把写额度打满，后面的统计会静默丢失。
+// 现在改成内存累加 delta，每 15s（或累积 200 事件）才合并写一次。
 // ═══════════════════════════════════════════════════════
+
+const statsBuffer = {
+  daily: new Map(),  // date → 计数增量
+  images: new Map(), // image → 计数增量
+  pkgs: new Map(),   // `${platform}|${package}` → 计数增量
+  events: 0,
+  lastFlush: 0,
+  flushing: false,
+};
+
+const STATS_FLUSH_EVENTS = 200;
+
+function bufferStats(event) {
+  const today = new Date().toISOString().slice(0, 10);
+  const isFailed = event.failed && event.status !== 401;
+  // 上游限流命中次数（一个请求可能碰到多个上游 429；故障转移后的 200 也算）
+  const rateLimited = Number(event.rateLimited) || (event.status === 429 ? 1 : 0);
+
+  const daily = statsBuffer.daily.get(today) || {
+    total: 0, pulls: 0, byPlatform: {}, byEvent: {}, errors: 0, rateLimited: 0,
+  };
+  daily.total += 1;
+  daily.byPlatform[event.platform] = (daily.byPlatform[event.platform] || 0) + 1;
+  if (event.event) daily.byEvent[event.event] = (daily.byEvent[event.event] || 0) + 1;
+  if (isFailed) daily.errors += 1;
+  if (rateLimited) daily.rateLimited = (daily.rateLimited || 0) + rateLimited;
+  if (event.event === "manifest") daily.pulls += 1;
+  statsBuffer.daily.set(today, daily);
+
+  if (event.event === "manifest" && event.image) {
+    const img = statsBuffer.images.get(event.image) || { total: 0, failed: 0, rateLimited: 0 };
+    img.total += 1;
+    img.lastPull = event.ts;
+    if (isFailed) { img.failed += 1; img.lastFailed = event.ts; }
+    if (rateLimited) img.rateLimited = (img.rateLimited || 0) + rateLimited;
+    statsBuffer.images.set(event.image, img);
+  }
+
+  if ((event.event === "npm-pkg" || event.event === "pypi-pkg") && event.package) {
+    const key = `${event.platform}|${event.package}`;
+    const pkg = statsBuffer.pkgs.get(key) || { platform: event.platform, package: event.package, total: 0, failed: 0, lastAccess: "" };
+    pkg.total += 1;
+    pkg.lastAccess = event.ts;
+    if (isFailed) pkg.failed += 1;
+    statsBuffer.pkgs.set(key, pkg);
+  }
+
+  statsBuffer.events += 1;
+}
+
+async function flushStats(kv) {
+  if (!kv || statsBuffer.flushing) return;
+  if (!statsBuffer.daily.size && !statsBuffer.images.size && !statsBuffer.pkgs.size) return;
+
+  // 先把增量取走再写：写入失败时只丢这次统计，不会重复计数
+  const daily = statsBuffer.daily;
+  const images = statsBuffer.images;
+  const pkgs = statsBuffer.pkgs;
+  statsBuffer.daily = new Map();
+  statsBuffer.images = new Map();
+  statsBuffer.pkgs = new Map();
+  statsBuffer.events = 0;
+  statsBuffer.lastFlush = Date.now();
+  statsBuffer.flushing = true;
+
+  try {
+    for (const [date, delta] of daily) {
+      const key = `stats:daily:${date}`;
+      const cur = JSON.parse((await kv.get(key)) || "null") || {
+        total: 0, pulls: 0, byPlatform: {}, byEvent: {}, errors: 0, rateLimited: 0,
+      };
+      cur.total += delta.total;
+      cur.pulls += delta.pulls;
+      cur.errors = (cur.errors || 0) + delta.errors;
+      cur.rateLimited = (cur.rateLimited || 0) + delta.rateLimited;
+      for (const [k, v] of Object.entries(delta.byPlatform)) cur.byPlatform[k] = (cur.byPlatform[k] || 0) + v;
+      for (const [k, v] of Object.entries(delta.byEvent)) cur.byEvent[k] = (cur.byEvent[k] || 0) + v;
+      await kv.put(key, JSON.stringify(cur), { expirationTtl: 60 * 60 * 24 * 30 });
+    }
+
+    for (const [image, delta] of images) {
+      const key = `stats:image:${image}`;
+      const cur = JSON.parse((await kv.get(key)) || "null") || { total: 0, failed: 0, rateLimited: 0 };
+      cur.total += delta.total;
+      cur.failed = (cur.failed || 0) + delta.failed;
+      cur.rateLimited = (cur.rateLimited || 0) + delta.rateLimited;
+      cur.lastPull = delta.lastPull || cur.lastPull;
+      if (delta.lastFailed) cur.lastFailed = delta.lastFailed;
+      await kv.put(key, JSON.stringify(cur), { expirationTtl: 60 * 60 * 24 * 90 });
+    }
+
+    for (const [key, delta] of pkgs) {
+      const kvKey = `stats:pkg:${key}`;
+      const cur = JSON.parse((await kv.get(kvKey)) || "null") || { total: 0, failed: 0 };
+      cur.total += delta.total;
+      cur.failed = (cur.failed || 0) + delta.failed;
+      cur.lastAccess = delta.lastAccess || cur.lastAccess;
+      await kv.put(kvKey, JSON.stringify(cur), { expirationTtl: 60 * 60 * 24 * 90 });
+    }
+  } catch (e) {
+    console.error("stats flush error:", e.message);
+  } finally {
+    statsBuffer.flushing = false;
+  }
+}
 
 async function recordStats(kv, event) {
   if (!kv || !event) return;
 
   // 只统计有意义的事件，跳过内部解析和低价值高频事件
   // manifest-digest: Docker 内部 multi-arch 二次解析，不是用户行为
-  // blob / auth: 频率极高，写 KV 会很快耗尽 1000次/天写额度，且易竞态
+  // blob / auth: 频率极高，且 blob 完全不计入“拉取”语义
   const SKIP_EVENTS = new Set(["manifest-digest", "blob", "auth"]);
   if (SKIP_EVENTS.has(event.event)) return;
 
-  const isFailed = event.failed && event.status !== 401;
+  bufferStats(event);
 
-  try {
-    // ── daily 汇总（每天一个 key，竞态窗口：同秒内多个 manifest/npm 请求）──
-    // 个人使用场景并发极低，剩余竞态概率可接受
-    const today = new Date().toISOString().slice(0, 10);
-    const dailyKey = `stats:daily:${today}`;
-    const raw = await kv.get(dailyKey);
-    const daily = raw ? JSON.parse(raw) : {
-      total: 0, pulls: 0, byPlatform: {}, byEvent: {}, errors: 0,
-    };
-
-    daily.total += 1;
-    daily.byPlatform[event.platform] = (daily.byPlatform[event.platform] || 0) + 1;
-    if (event.event) daily.byEvent[event.event] = (daily.byEvent[event.event] || 0) + 1;
-    if (isFailed) daily.errors += 1;
-    if (event.event === "manifest") daily.pulls += 1;
-
-    await kv.put(dailyKey, JSON.stringify(daily), { expirationTtl: 60 * 60 * 24 * 30 });
-
-    // ── 镜像维度（key 按 image 隔离，天然无竞态）──
-    if (event.event === "manifest" && event.image) {
-      const imgKey = `stats:image:${event.image}`;
-      const imgRaw = await kv.get(imgKey);
-      const img = imgRaw ? JSON.parse(imgRaw) : { total: 0, failed: 0, lastPull: "", lastFailed: "" };
-      img.total += 1;
-      img.lastPull = new Date().toISOString();
-      if (isFailed) { img.failed = (img.failed || 0) + 1; img.lastFailed = img.lastPull; }
-      await kv.put(imgKey, JSON.stringify(img), { expirationTtl: 60 * 60 * 24 * 90 });
-    }
-
-    // ── npm / pypi 包维度（key 按 package 隔离，天然无竞态）──
-    if ((event.event === "npm-pkg" || event.event === "pypi-pkg") && event.package) {
-      const pkgKey = `stats:pkg:${event.platform}:${event.package}`;
-      const pkgRaw = await kv.get(pkgKey);
-      const pkg = pkgRaw ? JSON.parse(pkgRaw) : { total: 0, failed: 0, lastAccess: "" };
-      pkg.total += 1;
-      pkg.lastAccess = new Date().toISOString();
-      if (isFailed) pkg.failed = (pkg.failed || 0) + 1;
-      await kv.put(pkgKey, JSON.stringify(pkg), { expirationTtl: 60 * 60 * 24 * 90 });
-    }
-  } catch (e) {
-    console.error("stats write error:", e.message);
-  }
+  const due = Date.now() - statsBuffer.lastFlush > CONFIG.statsFlushIntervalMs;
+  if (due || statsBuffer.events >= STATS_FLUSH_EVENTS) await flushStats(kv);
 }
 
 export default {
@@ -245,6 +384,18 @@ export default {
     // /api/stats → JSON 统计接口（供首页 fetch）
     if (url.pathname === "/api/stats") {
       return handleStatsApi(env.MIRROR_STATS);
+    }
+
+    // /api/diag → 实时探测各 Docker 上游（排查 429 / 限流用）
+    if (url.pathname === "/api/diag") {
+      return handleDiagApi(url, env);
+    }
+
+    // 不希望这个首页被搜索引擎收录（被爬 = 白耗 10 万次/天免费额度）
+    if (url.pathname === "/robots.txt") {
+      return new Response("User-agent: *\nDisallow: /\n", {
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=86400" },
+      });
     }
 
     // /api/debug → 直接dump KV原始数据，用于排查统计问题
@@ -266,13 +417,13 @@ export default {
     try {
       switch (config.type) {
         case "docker":
-          resp = await handleDocker(request, url, strippedPath, config, selfHost);
+          resp = await handleDocker(request, url, strippedPath, config, selfHost, env, ctx);
           break;
         case "npm":
-          resp = await handleNpm(request, url, strippedPath, config, selfHost);
+          resp = await handleNpm(request, url, strippedPath, config, selfHost, env, ctx);
           break;
         case "pypi":
-          resp = await handlePypi(request, url, strippedPath, config, selfHost);
+          resp = await handlePypi(request, url, strippedPath, config, selfHost, env, ctx);
           break;
         case "github":
           resp = await handleGithub(request, url, strippedPath, config, selfHost);
@@ -287,7 +438,9 @@ export default {
 
     // 异步记录统计（不阻塞响应返回）
     const ms = Date.now() - t0;
-    const log = buildLog(config, selfHost, strippedPath, request.method, resp.status, ms);
+    // 哪些上游返回了 429（故障转移后最终可能仍是 200，但限流事实要计入统计）
+    const rateLimitedCount = (resp.headers.get("x-mirror-ratelimited") || "").split(",").filter(Boolean).length;
+    const log = buildLog(config, selfHost, strippedPath, request.method, resp.status, ms, rateLimitedCount);
     if (log) {
       if (CONFIG.enableLogs) console.log(JSON.stringify(log));
       if (env.MIRROR_STATS) ctx.waitUntil(recordStats(env.MIRROR_STATS, log));
@@ -307,13 +460,16 @@ async function handleStatsApi(kv) {
   });
 
   try {
+    // 先把内存里未落盘的增量写下去，否则首页会少显示最近 15s 的数据
+    await flushStats(kv);
+
     // 读最近 7 天数据
     const days = [];
     for (let i = 0; i < 7; i++) {
       const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
       const raw = await kv.get(`stats:daily:${d}`);
       if (raw) days.push({ date: d, ...JSON.parse(raw) });
-      else days.push({ date: d, total: 0, byPlatform: {}, byEvent: {}, errors: 0 });
+      else days.push({ date: d, total: 0, byPlatform: {}, byEvent: {}, errors: 0, rateLimited: 0 });
     }
 
     // 读 Top 10 镜像
@@ -327,14 +483,25 @@ async function handleStatsApi(kv) {
     );
     images.sort((a, b) => (b.total || 0) - (a.total || 0));
 
-    // 读 Top 10 npm/pypi 包
+    // 读 Top 10 npm/pypi 包（key 形如 stats:pkg:npm|express）
     const pkgList = await kv.list({ prefix: "stats:pkg:" });
     const packages = await Promise.all(
       pkgList.keys.slice(0, 50).map(async (k) => {
         const raw = await kv.get(k.name);
         const data = raw ? JSON.parse(raw) : {};
-        const parts = k.name.replace("stats:pkg:", "").split(":");
-        return { platform: parts[0], package: parts.slice(1).join(":"), ...data };
+        const rest = k.name.replace("stats:pkg:", "");
+        // 新格式 platform|package；兼容早期 platform:package 的老 key
+        let platform, packageName;
+        if (rest.includes("|")) {
+          const sep = rest.indexOf("|");
+          platform = rest.slice(0, sep);
+          packageName = rest.slice(sep + 1);
+        } else {
+          const sep = rest.indexOf(":");
+          platform = sep === -1 ? rest : rest.slice(0, sep);
+          packageName = sep === -1 ? "" : rest.slice(sep + 1);
+        }
+        return { platform, package: packageName, ...data };
       })
     );
     packages.sort((a, b) => (b.total || 0) - (a.total || 0));
@@ -342,8 +509,9 @@ async function handleStatsApi(kv) {
     // totalImagePulls 直接从 images 维度累加，比 daily.pulls 更准确
     // （daily.pulls 是后加的字段，旧数据里缺失会导致数字偏低）
     const totalImagePulls = images.reduce((s, i) => s + (i.total || 0), 0);
+    const totalRateLimited = days.reduce((s, d) => s + (d.rateLimited || 0), 0);
 
-    return new Response(JSON.stringify({ days, images: images.slice(0, 10), packages: packages.slice(0, 10), totalImagePulls }), {
+    return new Response(JSON.stringify({ days, images: images.slice(0, 10), packages: packages.slice(0, 10), totalImagePulls, totalRateLimited }), {
       headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }
     });
   } catch (e) {
@@ -398,9 +566,10 @@ async function handleDebugApi(kv) {
 }
 
 // 根据请求路径提取有意义的日志/统计字段
-function buildLog(config, host, path, method, status, ms) {
+function buildLog(config, host, path, method, status, ms, rateLimitedCount) {
   // name 是配置表的 key（dockerhub/ghcr/gcr/gar/quay/npm/pypi/github），比 type 更精确
   const base = { ts: new Date().toISOString(), platform: config.name || config.type, host, method, status, ms };
+  if (rateLimitedCount) base.rateLimited = rateLimitedCount;
 
   if (config.type === "docker") {
     const mani = path.match(/^\/v2\/(.+)\/manifests\/([^?]+)/);
@@ -466,127 +635,540 @@ function resolveConfig(url, selfHost) {
 
 // ═══════════════════════════════════════════════════════
 // ⑤ Docker 协议代理（兼容所有 OCI Distribution Spec 平台）
+//
+//  与旧实现的区别：
+//   ① 多上游故障转移：Docker Hub 在 CF 共享出口 IP 上常年 429，命中限流就换上游
+//   ② token 自管理：上游之间 token 不通用，跨上游时由 Worker 自己申请 token
+//   ③ manifest 边缘缓存：digest 长缓存、tag 短缓存，回源失败时用旧缓存兜底
+//   ④ blob 单跳 302：不再多发一次 HEAD 子请求（旧实现每个 blob 要 2 次子请求 + 最多 5s 等待）
 // ═══════════════════════════════════════════════════════
 
-async function handleDocker(request, url, strippedPath, config, selfHost) {
-  const { upstream } = config;
+// 进程内状态（每个 isolate 一份，用来省掉重复的 token / challenge 请求）
+const upstreamCooldown = new Map(); // upstream.name → 冷却截止时间戳
+const tokenCache = new Map();       // `${upstream.name}|${repo}` → { token, exp }
+const challengeCache = new Map();   // upstream.name → { realm, service, exp }
 
-  // /token → 代理到上游 auth 端点
+const COOLDOWN_MS = {
+  rateLimited: 10 * 60 * 1000, // 429：Docker Hub 的窗口是 1 小时，冷却 10 分钟足够避开连续失败
+  forbidden:    5 * 60 * 1000,
+  serverError: 60 * 1000,
+  network:     30 * 1000,
+};
+
+const UPSTREAM_TIMEOUT_MS = {
+  manifest: 12000,      // manifest 很小，12s 还不回来就是不可达
+  blobRedirect: 15000,  // blob 只等第一跳 302，不等文件本体
+  token: 10000,
+};
+
+function cooldownRemaining(up) {
+  return Math.max(0, (upstreamCooldown.get(up.name) || 0) - Date.now());
+}
+
+// 冷却标记同时写 Cache API：进程内 Map 只在单个 isolate 里有效，
+// 而同一个机房有多个 isolate，共享缓存能让整个 POP 只交一次 429 过路费。
+function cooldownKey(up) {
+  return new Request(`https://cooldown.cache.internal/${up.name}`);
+}
+
+function markCooldown(up, ms, reason, ctx) {
+  upstreamCooldown.set(up.name, Date.now() + ms);
+  if (ctx) {
+    cachePut(ctx, cooldownKey(up), new Response("1", { headers: { "Cache-Control": `public, max-age=${Math.ceil(ms / 1000)}` } }));
+  }
+  if (CONFIG.enableLogs) {
+    console.log(JSON.stringify({ ts: new Date().toISOString(), event: "upstream-cooldown", upstream: up.name, ms, reason }));
+  }
+}
+
+// 上游候选列表：支持环境变量覆盖顺序，并跳过冷却中的上游
+async function pickUpstreams(config, env, ctx) {
+  let list = (config.upstreams || []).slice();
+  const override = config.name === "dockerhub" && env ? env.DOCKERHUB_UPSTREAMS : null;
+  if (override) {
+    const picked = [];
+    for (const token of String(override).split(",").map((s) => s.trim()).filter(Boolean)) {
+      const hit = list.find((u) => u.name === token || new URL(u.registry).host === token);
+      if (hit && !picked.includes(hit)) picked.push(hit);
+    }
+    if (picked.length) list = picked;
+  }
+  // 进程内冷却 + 同机房共享冷却，两者任一命中就跳过
+  const cooling = await Promise.all(list.map(async (u) => {
+    if (cooldownRemaining(u) > 0) return true;
+    return !!(await cacheMatch(cooldownKey(u)));
+  }));
+  const ready = list.filter((_, i) => !cooling[i]);
+  return ready.length ? ready : list; // 全都在冷却也要试，否则只能直接失败
+}
+
+// 解析 WWW-Authenticate: Bearer realm="...",service="..."
+function parseChallenge(headerValue) {
+  if (!headerValue || !/^\s*bearer/i.test(headerValue)) return null;
+  const realm = headerValue.match(/realm="([^"]+)"/i);
+  if (!realm) return null;
+  const service = headerValue.match(/service="([^"]+)"/i);
+  return { realm: realm[1], service: service ? service[1] : null };
+}
+
+// 探测上游的 token 端点（tokenUrl 没配或配错时的兜底）
+async function discoverChallenge(up) {
+  const cached = challengeCache.get(up.name);
+  if (cached && cached.exp > Date.now()) return cached;
+  try {
+    const resp = await fetch(up.registry + "/v2/", { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS.token) });
+    const ch = parseChallenge(resp.headers.get("WWW-Authenticate"));
+    if (ch) {
+      const entry = { ...ch, exp: Date.now() + 60 * 60 * 1000 };
+      challengeCache.set(up.name, entry);
+      return entry;
+    }
+  } catch (_) { /* 探测失败就当作未知 */ }
+  return null;
+}
+
+function envBasicAuth(env) {
+  if (!env || !env.DOCKERHUB_USERNAME || !env.DOCKERHUB_TOKEN) return null;
+  return btoa(`${env.DOCKERHUB_USERNAME}:${env.DOCKERHUB_TOKEN}`);
+}
+
+// 向指定上游申请 token（按 repo 缓存到过期前 30s）
+async function obtainUpstreamToken(up, repo, challengeHeader, env) {
+  if (!repo) return null;
+  const key = `${up.name}|${repo}`;
+  const now = Date.now();
+  const cached = tokenCache.get(key);
+  if (cached && cached.exp > now) return cached.token;
+
+  const challenge = parseChallenge(challengeHeader) || (await discoverChallenge(up));
+  if (!challenge || !challenge.realm) return null;
+
+  let target;
+  try { target = new URL(challenge.realm); } catch (_) { return null; }
+  if (challenge.service && !target.searchParams.has("service")) target.searchParams.set("service", challenge.service);
+  if (!target.searchParams.has("scope")) target.searchParams.set("scope", `repository:${repo}:pull`);
+
+  const headers = { Accept: "application/json" };
+  const basic = up.envAuth ? envBasicAuth(env) : null;
+  if (basic) headers.Authorization = "Basic " + basic;
+
+  let resp;
+  try { resp = await fetch(target.toString(), { headers, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS.token) }); } catch (_) { return null; }
+  if (!resp.ok) return null;
+  let data;
+  try { data = await resp.json(); } catch (_) { return null; }
+  const token = data.token || data.access_token;
+  if (!token) return null;
+
+  const ttlSec = Math.max(60, Math.min((Number(data.expires_in) || 300) - 30, 600));
+  if (tokenCache.size > 500) tokenCache.clear();
+  tokenCache.set(key, { token, exp: now + ttlSec * 1000 });
+  return token;
+}
+
+// ── 缓存工具 ─────────────────────────────────────────
+function hashString(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+// Docker / containerd 发来的 Accept 顺序可能不同，规范化后再做缓存变体，
+// 否则同一种 manifest 会因为头顺序不同而反复击穿缓存
+function normalizeAccept(accept) {
+  return (accept || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).sort().join(",");
+}
+
+function manifestCacheKey(url, accept) {
+  return new Request(`https://manifest.cache.internal${url.pathname}?a=${hashString(normalizeAccept(accept))}`);
+}
+
+function metadataCacheKey(kind, url, accept) {
+  return new Request(`https://metadata.cache.internal/${kind}?u=${encodeURIComponent(url.pathname + url.search)}&a=${hashString(normalizeAccept(accept))}`);
+}
+
+async function cacheMatch(key) {
+  try { return await caches.default.match(key); } catch (_) { return null; }
+}
+
+function cachePut(ctx, key, response) {
+  try {
+    const p = caches.default.put(key, response).catch(() => {});
+    if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+    else if (ctx) ctx.waitUntil(p);
+  } catch (_) { /* 本地 dev / 环境不支持 cache 时忽略 */ }
+}
+
+// 存缓存：用 x-mirror-stored-at 自己控制“新鲜度”
+// （Docker Hub / daocloud 的 manifest 响应都没有 Cache-Control，不能靠它）
+function storeInCache(ctx, key, body, headers, storeSec, upstream) {
+  const stored = new Response(body, { status: 200, headers: new Headers(headers) });
+  stored.headers.set("x-mirror-stored-at", String(Date.now()));
+  stored.headers.set("x-mirror-upstream", upstream || "cache");
+  stored.headers.set("Cache-Control", `public, max-age=${storeSec}`);
+  stored.headers.delete("Vary");
+  stored.headers.delete("Set-Cookie");
+  stored.headers.delete("x-mirror-cache");
+  cachePut(ctx, key, stored);
+}
+
+// 读缓存：调用方自己用 x-mirror-stored-at 判断新鲜度
+// clientMaxAge：给客户端的 Cache-Control（存缓存的 TTL 比它长得多，
+// 不能让“7 天存储期”泄漏给客户端/中间缓存，否则 tag manifest 会被缓存很久）
+function cacheHitResponse(cached, cacheState, clientMaxAge) {
+  const headers = filterResponseHeaders(cached.headers);
+  headers.delete("x-mirror-stored-at");
+  headers.set("x-mirror-cache", cacheState);
+  if (clientMaxAge) headers.set("Cache-Control", `public, max-age=${clientMaxAge}`);
+  else headers.delete("Cache-Control");
+  return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers });
+}
+
+async function cacheLookup(key, freshSec) {
+  const cached = await cacheMatch(key);
+  if (!cached) return { hit: null, stale: null };
+  const storedAt = Number(cached.headers.get("x-mirror-stored-at") || 0);
+  const ageSec = (Date.now() - storedAt) / 1000;
+  return ageSec < freshSec ? { hit: cached, stale: null } : { hit: null, stale: cached };
+}
+
+function pickHeaders(headers, names) {
+  const out = {};
+  for (const n of names) {
+    const v = headers.get(n);
+    if (v) out[n] = v;
+  }
+  return out;
+}
+
+// ── 请求 / 响应处理 ──────────────────────────────────
+
+// 客户端 token 只对 primary 上游有效（/token 只从 primary 签发），
+// 转发给镜像上游时必须丢掉客户端的 Authorization，改由 Worker 自己申请。
+function buildUpstreamHeaders(original, up, clientAuth) {
+  const headers = sanitizeRequestHeaders(original, new URL(up.registry).host);
+  if (!(up.primary && clientAuth)) headers.delete("Authorization");
+  return headers;
+}
+
+async function dockerFetch(up, strippedPath, search, request, headers, opts) {
+  const h = new Headers(headers);
+  // 需要在 Worker 里缓冲（manifest）或中转 body 的场景统一用 identity：
+  // 避免“上游压缩 + 我们缓冲后重发”导致 Content-Encoding 与实际内容不一致
+  if (opts.identityEncoding) h.set("Accept-Encoding", "identity");
+  const init = {
+    method: request.method,
+    headers: h,
+    redirect: opts.manualRedirect ? "manual" : "follow",
+  };
+  if (!["GET", "HEAD"].includes(request.method)) init.body = request.body;
+
+  // 上游超时：主上游在国内网络下常常是“不可达”而不是“报错”，
+  // 没有超时保护就会一直挂到 CF 的 30s 全局超时，故障转移根本没机会执行。
+  // 定时器在拿到响应头后立即清理，不会打断后面的 body 流式传输。
+  let timer = null;
+  if (opts.timeoutMs) {
+    const ctrl = new AbortController();
+    init.signal = ctrl.signal;
+    timer = setTimeout(() => ctrl.abort("upstream timeout"), opts.timeoutMs);
+  }
+  try {
+    return await fetch(up.registry + strippedPath + search, init);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// blob：直接 302 给客户端去 CDN 下载（大文件不过 Worker，省 CPU 也不占缓存）
+// 关键：转成 302 而不是透传 307，因为跨域重定向时客户端会自动丢掉 Authorization，
+// 正好满足 S3/CDN 预签名 URL 不能带额外头的要求。
+function blobResponse(resp, url, up, proxyBlobs) {
+  if (!proxyBlobs && resp.status >= 300 && resp.status < 400) {
+    const location = resp.headers.get("Location");
+    if (location) {
+      let target = location;
+      try { target = new URL(location, url.toString()).toString(); } catch (_) {}
+      const headers = new Headers();
+      headers.set("Location", target);
+      headers.set("x-mirror-upstream", up.name);
+      headers.set("x-mirror-cache", "BYPASS");
+      return new Response(null, { status: 302, headers });
+    }
+  }
+  const headers = filterResponseHeaders(resp.headers);
+  headers.set("x-mirror-upstream", up.name);
+  headers.set("x-mirror-cache", "BYPASS");
+  return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers });
+}
+
+async function handleDocker(request, url, strippedPath, config, selfHost, env, ctx) {
+  // /token → 只向 primary 上游申请（客户端 token 的意义就是给 primary 用）
   if (strippedPath.startsWith("/token")) {
-    const targetUrl = upstream.auth + "/token" + url.search;
-    const resp = await fetchUpstream(targetUrl, request, new URL(upstream.auth).host);
-    return new Response(resp.body, {
-      status: resp.status,
-      headers: filterResponseHeaders(resp.headers),
-    });
+    return await handleDockerToken(request, url, config, env);
   }
 
-  // /v2/ → 代理到 registry
-  if (strippedPath.startsWith("/v2/")) {
-    const targetUrl = upstream.registry + strippedPath + url.search;
-    const upstreamHost = new URL(upstream.registry).host;
+  if (!strippedPath.startsWith("/v2/")) {
+    return new Response("Docker proxy: invalid path", { status: 400 });
+  }
 
-    // blob 层处理：
-    // Docker Hub blob 请求会经历两段跳转：
-    //   registry-1.docker.io → production.cloudflare.docker.com → S3 预签名 URL
-    // S3 预签名 URL 自带签名，不能携带额外的 Authorization/x-amz-* 头，否则签名校验失败
-    // 正确做法：用带 token 的头请求 registry，跟随重定向，最终拿到 S3 直链后 302 给客户端
-    // 客户端直连 S3 下载，不携带任何额外头（浏览器/Docker 客户端对跨域 302 默认丢弃 Auth 头）
-    if (strippedPath.includes("/blobs/sha256:") && request.method === "GET") {
-      // 用 registry token 请求，redirect: "manual" 只跟第一跳
-      const firstResp = await fetch(targetUrl, {
-        method: "GET",
-        headers: sanitizeRequestHeaders(request.headers, upstreamHost),
-        redirect: "manual",
-      });
+  const matched = strippedPath.match(/^\/v2\/(.+?)\/(manifests|blobs)\/([^/]+)$/);
+  const repo = matched ? matched[1] : null;
+  const kind = matched ? matched[2] : null;
+  const ref = matched ? matched[3] : null;
+  const isManifest = kind === "manifests";
+  const isBlob = kind === "blobs";
+  const isDigestRef = !!ref && ref.startsWith("sha256:");
+  const clientAuth = request.headers.get("Authorization");
+  const proxyBlobs = config.proxyBlobs || String((env && env.PROXY_BLOBS) || "") === "true";
 
-      // registry 返回 307/302 → CDN/S3
-      if (firstResp.status === 307 || firstResp.status === 302 || firstResp.status === 301) {
-        const cdnUrl = firstResp.headers.get("Location");
-        if (cdnUrl) {
-          // 继续跟随，拿到最终 S3 预签名 URL（可能再跳一次）
-          // 5s 超时保护，避免 CDN 无响应时 Worker 卡到 30s 全局超时
-          const abortCtrl = new AbortController();
-          const timer = setTimeout(() => abortCtrl.abort(), 5000);
-          let finalUrl = cdnUrl;
-          try {
-            const secondResp = await fetch(cdnUrl, {
-              method: "HEAD",
-              redirect: "follow",
-              signal: abortCtrl.signal,
-            });
-            if (secondResp.url && secondResp.url !== cdnUrl) finalUrl = secondResp.url;
-          } catch (_) {
-            // 超时或网络错误：降级直接用第一跳 CDN URL
-          } finally {
-            clearTimeout(timer);
-          }
-          // 302 给 Docker 客户端，客户端直连 S3，不携带 Authorization 头
-          return Response.redirect(finalUrl, 302);
-        }
+  // ── manifest 缓存（只缓存匿名 GET：带 Authorization 的请求不缓存，避免私库内容串号）──
+  const cacheable = isManifest && request.method === "GET" && !clientAuth;
+  let cacheKey = null;
+  let staleCopy = null;
+  if (cacheable) {
+    cacheKey = manifestCacheKey(url, request.headers.get("Accept"));
+    const cached = await cacheMatch(cacheKey);
+    if (cached) {
+      const ageSec = (Date.now() - Number(cached.headers.get("x-mirror-stored-at") || 0)) / 1000;
+      // digest 寻址的内容不可变，缓存里有就直接用，不管多旧
+      if (isDigestRef || ageSec < CONFIG.manifestTagFreshSec) {
+        return cacheHitResponse(cached, "HIT", isDigestRef ? 86400 : CONFIG.manifestTagFreshSec);
       }
+      staleCopy = cached; // 过期副本：回源失败时拿它兜底
+    }
+  }
 
-      // registry 直接返回数据（无重定向）：流式透传
-      if (firstResp.status === 200) {
-        return new Response(firstResp.body, {
-          status: 200,
-          headers: filterResponseHeaders(firstResp.headers),
-        });
-      }
+  // 只有 GET/HEAD 做故障转移：PUT/POST/PATCH 是 push 请求，重试可能写坏仓库
+  const canFailover = request.method === "GET" || request.method === "HEAD";
+  const candidates = await pickUpstreams(config, env, ctx);
+  const list = canFailover ? candidates : candidates.slice(0, 1);
 
-      // 其他状态（401、404 等）透传
-      return new Response(firstResp.body, {
-        status: firstResp.status,
-        headers: filterResponseHeaders(firstResp.headers),
+  // 记录“被上游限流”的次数：即使故障转移后最终返回 200，也要让首页能看到
+  // Docker Hub 到底把我们挡了多少次（这是判断该不该配账号/换顺序的依据）
+  const rateLimitedBy = [];
+  const finish = (r) => {
+    if (rateLimitedBy.length) r.headers.set("x-mirror-ratelimited", rateLimitedBy.join(","));
+    return r;
+  };
+
+  let firstError = null;
+  for (const up of list) {
+    const headers = buildUpstreamHeaders(request.headers, up, clientAuth);
+    let resp;
+    try {
+      resp = await dockerFetch(up, strippedPath, url.search, request, headers, {
+        manualRedirect: isBlob && !proxyBlobs,
+        identityEncoding: isManifest || proxyBlobs,
+        timeoutMs: isManifest ? UPSTREAM_TIMEOUT_MS.manifest : UPSTREAM_TIMEOUT_MS.blobRedirect,
       });
+    } catch (e) {
+      markCooldown(up, COOLDOWN_MS.network, "network:" + e.message, ctx);
+      firstError = firstError || new Response(`upstream ${up.name} unreachable: ${e.message}`, { status: 502 });
+      continue;
     }
 
-    const resp = await fetchUpstream(targetUrl, request, upstreamHost);
-    const headers = filterResponseHeaders(resp.headers);
+    // 401：用 Worker 自己申请的 token 再试一次
+    // （覆盖 token 过期、以及跨上游时客户端 token 根本不被接受的情况）
+    if (resp.status === 401 && repo) {
+      const token = await obtainUpstreamToken(up, repo, resp.headers.get("WWW-Authenticate"), env);
+      if (token) {
+        const retryHeaders = new Headers(headers);
+        retryHeaders.set("Authorization", "Bearer " + token);
+        try {
+          const retry = await dockerFetch(up, strippedPath, url.search, request, retryHeaders, {
+            manualRedirect: isBlob && !proxyBlobs,
+            identityEncoding: isManifest || proxyBlobs,
+            timeoutMs: isManifest ? UPSTREAM_TIMEOUT_MS.manifest : UPSTREAM_TIMEOUT_MS.blobRedirect,
+          });
+          if (retry.status !== 401) resp = retry;
+        } catch (_) { /* 保持原 401 */ }
+      }
+    }
 
-    // 改写 WWW-Authenticate — 把 realm 指向我们自己的 /token
+    // 换上游：限流 / 拒绝 / 上游故障
+    if (resp.status === 429 || resp.status === 403 || resp.status >= 500) {
+      const ms = resp.status === 429 ? COOLDOWN_MS.rateLimited
+        : resp.status === 403 ? COOLDOWN_MS.forbidden
+          : COOLDOWN_MS.serverError;
+      markCooldown(up, ms, "status:" + resp.status, ctx);
+      if (resp.status === 429) rateLimitedBy.push(up.name);
+      firstError = firstError || resp;
+      continue;
+    }
+    // 404 可能只是这个镜像上游没同步，继续试下一个
+    if (resp.status === 404 && list.length > 1) {
+      firstError = firstError || resp;
+      continue;
+    }
+
+    // ── blob：直接 302 到 CDN ──
+    if (isBlob) return finish(blobResponse(resp, url, up, proxyBlobs));
+
+    // ── manifest：命中后写缓存 ──
+    if (resp.status === 200 && isManifest) {
+      const body = await resp.arrayBuffer();
+      const headers = filterResponseHeaders(resp.headers);
+      headers.delete("Content-Encoding"); // 上面用的是 identity，防止上游仍然压缩导致头实不符
+      headers.set("x-mirror-upstream", up.name);
+      headers.set("x-mirror-cache", "MISS");
+      if (cacheable) {
+        headers.set("Vary", "Accept");
+        headers.set("Cache-Control", `public, max-age=${isDigestRef ? 86400 : CONFIG.manifestTagFreshSec}`);
+      }
+      if (cacheable && cacheKey) {
+        storeInCache(ctx, cacheKey, body, headers, isDigestRef ? CONFIG.manifestDigestStoreSec : CONFIG.manifestTagStoreSec, up.name);
+      }
+      return finish(new Response(body, { status: 200, headers }));
+    }
+
+    // 其它状态（401/404/400…）原样透传，并把 WWW-Authenticate 的 realm 指回自己的 /token
+    const passthrough = filterResponseHeaders(resp.headers);
+    passthrough.set("x-mirror-upstream", up.name);
+    passthrough.set("x-mirror-cache", "BYPASS");
     const wwwAuth = resp.headers.get("WWW-Authenticate");
     if (wwwAuth) {
-      const rewritten = wwwAuth.replace(
-        /realm="https?:\/\/[^"]+\/token"/,
-        `realm="https://${selfHost}/token"`
-      );
-      headers.set("WWW-Authenticate", rewritten);
+      passthrough.set("WWW-Authenticate", wwwAuth.replace(/realm="https?:\/\/[^"]+"/i, `realm="https://${selfHost}/token"`));
     }
-
-    return new Response(resp.body, {
-      status: resp.status,
-      statusText: resp.statusText,
-      headers,
-    });
+    return finish(new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: passthrough }));
   }
 
-  return new Response("Docker proxy: invalid path", { status: 400 });
+  // ── 全部上游都失败 ──
+  // 有旧缓存就用旧缓存兜底：用户宁愿拿到几分钟前的 manifest，也不想看到 429
+  if (staleCopy) return finish(cacheHitResponse(staleCopy, "STALE", CONFIG.manifestTagFreshSec));
+  if (firstError) {
+    const headers = filterResponseHeaders(firstError.headers);
+    headers.set("x-mirror-cache", "MISS");
+    headers.set("x-mirror-error", "all-upstreams-failed");
+    headers.set("x-mirror-cooldown", list.map((u) => `${u.name}:${Math.round(cooldownRemaining(u) / 1000)}s`).join(","));
+    return finish(new Response(firstError.body, { status: firstError.status, statusText: firstError.statusText, headers }));
+  }
+  return new Response("No upstream available", { status: 502 });
+}
+
+// /token：客户端从这里拿 primary 上游的 token
+async function handleDockerToken(request, url, config, env) {
+  const list = config.upstreams || [];
+  const primary = list.find((u) => u.primary) || list[0];
+  if (!primary) return new Response("Docker proxy: no upstream configured", { status: 502 });
+
+  let tokenUrl = primary.tokenUrl;
+  if (!tokenUrl) {
+    const ch = await discoverChallenge(primary);
+    if (ch) tokenUrl = ch.realm;
+  }
+  if (!tokenUrl) return new Response("Docker proxy: cannot determine token endpoint", { status: 502 });
+
+  let target;
+  try { target = new URL(tokenUrl); } catch (_) { return new Response("Docker proxy: bad token endpoint", { status: 502 }); }
+  for (const [k, v] of url.searchParams) if (!target.searchParams.has(k)) target.searchParams.set(k, v);
+  if (!target.searchParams.has("service") && primary.service) target.searchParams.set("service", primary.service);
+
+  const headers = sanitizeRequestHeaders(request.headers, target.host);
+  // 配了 Docker Hub 账号就把匿名请求升级成账号请求：
+  // 认证额度按账号算（200 次/6h），不用再和全 CF 用户抢共享出口 IP 的 100 次/小时
+  if (primary.envAuth && !headers.get("Authorization")) {
+    const basic = envBasicAuth(env);
+    if (basic) headers.set("Authorization", "Basic " + basic);
+  }
+
+  const resp = await fetch(target.toString(), { method: request.method, headers, redirect: "follow" });
+  return new Response(resp.body, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers: filterResponseHeaders(resp.headers),
+  });
+}
+
+// 诊断端点：实时探测每个 Docker Hub 上游，把限流响应头原样返回
+//   用法：curl https://docker.51ac.cc/api/diag
+//   （每次调用会在各上游产生 1 次 hello-world manifest 请求）
+async function handleDiagApi(url, env) {
+  const repo = url.searchParams.get("repo") || "library/hello-world";
+  const accept = "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json";
+  const results = [];
+
+  for (const up of REGISTRY_CONFIGS.dockerhub.upstreams || []) {
+    const row = { upstream: up.name, registry: up.registry, cooldownSec: Math.round(cooldownRemaining(up) / 1000), ok: false };
+    try {
+      const target = `${up.registry}/v2/${repo}/manifests/latest`;
+      const signal = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS.manifest);
+      let resp = await fetch(target, { headers: { Accept: accept }, redirect: "follow", signal });
+      row.firstStatus = resp.status;
+      if (resp.status === 401) {
+        const ch = parseChallenge(resp.headers.get("WWW-Authenticate")) || (await discoverChallenge(up));
+        row.tokenRealm = ch ? ch.realm : null;
+        const token = await obtainUpstreamToken(up, repo, resp.headers.get("WWW-Authenticate"), env);
+        row.tokenOk = !!token;
+        if (token) {
+          resp = await fetch(target, { headers: { Accept: accept, Authorization: "Bearer " + token }, redirect: "follow", signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS.manifest) });
+        }
+      }
+      row.status = resp.status;
+      row.ok = resp.status === 200;
+      row.ratelimit = pickHeaders(resp.headers, [
+        "ratelimit-limit", "ratelimit-remaining", "docker-ratelimit-source",
+        "x-ratelimit-limit", "x-ratelimit-remaining", "retry-after",
+      ]);
+      try { if (resp.body) await resp.body.cancel(); } catch (_) {}
+    } catch (e) {
+      row.error = e.message;
+    }
+    results.push(row);
+  }
+
+  return new Response(JSON.stringify({
+    ts: new Date().toISOString(),
+    repo,
+    dockerHubAuth: !!(env && env.DOCKERHUB_USERNAME),
+    upstreamOverride: (env && env.DOCKERHUB_UPSTREAMS) || null,
+    upstreams: results,
+  }, null, 2), {
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
 }
 
 // ═══════════════════════════════════════════════════════
 // ⑥ npm 代理
 // ═══════════════════════════════════════════════════════
 
-async function handleNpm(request, url, strippedPath, config, selfHost) {
+async function handleNpm(request, url, strippedPath, config, selfHost, env, ctx) {
   const { upstream, rewriteTarballUrls } = config;
   const targetUrl = upstream.registry + strippedPath + url.search;
   const upstreamHost = new URL(upstream.registry).host;
 
-  const resp = await fetchUpstream(targetUrl, request, upstreamHost);
+  // 元数据（JSON）缓存：tarball 是本域名下的路径，体积大且不可变，不入缓存
+  const isMetadata = !strippedPath.endsWith(".tgz");
+  const cacheable = isMetadata && request.method === "GET" && !request.headers.get("Authorization");
+  let cacheKey = null;
+  let staleCopy = null;
+  if (cacheable) {
+    cacheKey = metadataCacheKey("npm", url, request.headers.get("Accept"));
+    const { hit, stale } = await cacheLookup(cacheKey, CONFIG.metadataFreshSec);
+    if (hit) return cacheHitResponse(hit, "HIT", CONFIG.metadataFreshSec);
+    staleCopy = stale;
+  }
+
+  const resp = await fetchUpstream(targetUrl, request, upstreamHost, { identityEncoding: true });
   const headers = filterResponseHeaders(resp.headers);
   const ct = resp.headers.get("Content-Type") || "";
 
+  // 上游挂了/被限流：能用旧缓存就用旧缓存
+  if (staleCopy && (resp.status === 429 || resp.status >= 500)) {
+    return cacheHitResponse(staleCopy, "STALE", CONFIG.metadataFreshSec);
+  }
+
   // JSON 响应（包元数据）中的 tarball URL 需要改写，否则客户端会直接去 npmjs.org 下载
-  if (rewriteTarballUrls && ct.includes("application/json")) {
+  if (rewriteTarballUrls && ct.includes("application/json") && resp.status === 200) {
     const text = await resp.text();
     const selfBase = `https://${selfHost}`;
     // 同时替换 https:// 和 http:// 变体，避免旧包元数据里的 http 链接漏掉
     const rewritten = text
-      .replaceAll("https://" + new URL(upstream.registry).host, selfBase)
-      .replaceAll("http://"  + new URL(upstream.registry).host, selfBase);
-    headers.set("Content-Type", "application/json");
-    return new Response(rewritten, { status: resp.status, headers });
+      .replaceAll("https://" + upstreamHost, selfBase)
+      .replaceAll("http://"  + upstreamHost, selfBase);
+    headers.set("Content-Type", "application/json; charset=utf-8");
+    dropStaleBodyHeaders(headers); // 改写后长度/编码/ETag 全部失效
+    if (cacheable && cacheKey) storeInCache(ctx, cacheKey, rewritten, headers, CONFIG.metadataStoreSec, "npm");
+    return new Response(rewritten, { status: 200, headers });
   }
 
   return new Response(resp.body, { status: resp.status, headers });
@@ -596,7 +1178,7 @@ async function handleNpm(request, url, strippedPath, config, selfHost) {
 // ⑦ PyPI 代理
 // ═══════════════════════════════════════════════════════
 
-async function handlePypi(request, url, strippedPath, config, selfHost) {
+async function handlePypi(request, url, strippedPath, config, selfHost, env, ctx) {
   const { upstream, rewriteDownloadUrls } = config;
 
   // /packages/ 实际文件由 files.pythonhosted.org 提供，302 重定向最省流量
@@ -607,18 +1189,36 @@ async function handlePypi(request, url, strippedPath, config, selfHost) {
 
   const targetUrl = upstream.registry + strippedPath + url.search;
   const upstreamHost = new URL(upstream.registry).host;
-  const resp = await fetchUpstream(targetUrl, request, upstreamHost);
+
+  // Simple API 的 HTML / JSON 元数据缓存（包文件已在上面 302 走了）
+  const cacheable = request.method === "GET" && !request.headers.get("Authorization");
+  let cacheKey = null;
+  let staleCopy = null;
+  if (cacheable) {
+    cacheKey = metadataCacheKey("pypi", url, request.headers.get("Accept"));
+    const { hit, stale } = await cacheLookup(cacheKey, CONFIG.metadataFreshSec);
+    if (hit) return cacheHitResponse(hit, "HIT", CONFIG.metadataFreshSec);
+    staleCopy = stale;
+  }
+
+  const resp = await fetchUpstream(targetUrl, request, upstreamHost, { identityEncoding: true });
   const headers = filterResponseHeaders(resp.headers);
   const ct = resp.headers.get("Content-Type") || "";
 
+  if (staleCopy && (resp.status === 429 || resp.status >= 500)) {
+    return cacheHitResponse(staleCopy, "STALE", CONFIG.metadataFreshSec);
+  }
+
   // Simple API（HTML）/ JSON API 中的下载链接改写
-  if (rewriteDownloadUrls && (ct.includes("text/html") || ct.includes("application/json") || ct.includes("application/vnd.pypi"))) {
+  if (rewriteDownloadUrls && resp.status === 200 && (ct.includes("text/html") || ct.includes("application/json") || ct.includes("application/vnd.pypi"))) {
     const text = await resp.text();
     const rewritten = text
       .replaceAll("https://files.pythonhosted.org", `https://${selfHost}`)
       .replaceAll("https://pypi.org", `https://${selfHost}`);
     headers.set("Content-Type", ct);
-    return new Response(rewritten, { status: resp.status, headers });
+    dropStaleBodyHeaders(headers); // 改写后长度/编码/ETag 全部失效
+    if (cacheable && cacheKey) storeInCache(ctx, cacheKey, rewritten, headers, CONFIG.metadataStoreSec, "pypi");
+    return new Response(rewritten, { status: 200, headers });
   }
 
   return new Response(resp.body, { status: resp.status, headers });
@@ -670,7 +1270,12 @@ async function proxyGithubFile(request, targetUrl, upstreamHost) {
 
   if (resp.status === 301 || resp.status === 302 || resp.status === 307 || resp.status === 308) {
     const location = resp.headers.get("Location");
-    if (location) return Response.redirect(location, 302);
+    if (location) {
+      // 解析相对 Location，否则客户端拿到相对地址会拼错
+      let target = location;
+      try { target = new URL(location, targetUrl).toString(); } catch (_) {}
+      return Response.redirect(target, 302);
+    }
   }
 
   return new Response(resp.body, {
@@ -683,10 +1288,14 @@ async function proxyGithubFile(request, targetUrl, upstreamHost) {
 // ⑨ 工具函数
 // ═══════════════════════════════════════════════════════
 
-async function fetchUpstream(targetUrl, originalRequest, upstreamHost) {
+async function fetchUpstream(targetUrl, originalRequest, upstreamHost, opts) {
+  const headers = sanitizeRequestHeaders(originalRequest.headers, upstreamHost);
+  // 需要在 Worker 里缓冲并改写 body 的场景（npm/pypi 元数据）用 identity:
+  // 否则“上游压缩 + 我们解压改写”会让 Content-Encoding 和实际内容对不上
+  if (opts && opts.identityEncoding) headers.set("Accept-Encoding", "identity");
   const req = new Request(targetUrl, {
     method: originalRequest.method,
-    headers: sanitizeRequestHeaders(originalRequest.headers, upstreamHost),
+    headers,
     body: ["GET", "HEAD"].includes(originalRequest.method) ? null : originalRequest.body,
     redirect: "follow",
   });
@@ -711,10 +1320,21 @@ function filterResponseHeaders(original) {
     "transfer-encoding", "connection", "keep-alive",
     "upgrade", "proxy-authenticate", "proxy-authorization",
     "te", "trailer",
+    // 上游 cookie不能透给客户端（实测 auth.docker.io 会下发 __cf_bm，
+    // 而它的 Domain 是 auth.docker.io，透传后行为不可预期）
+    "set-cookie", "set-cookie2",
   ]);
   for (const [k, v] of original.entries()) {
     if (!skip.has(k.toLowerCase())) headers.set(k, v);
   }
+  return headers;
+}
+
+// body 被改写过（长度一定变了）后必须丢弃这几个头，否则客户端会按错的长度/编码解析
+function dropStaleBodyHeaders(headers) {
+  headers.delete("Content-Length");
+  headers.delete("Content-Encoding");
+  headers.delete("ETag");
   return headers;
 }
 
@@ -744,6 +1364,7 @@ async function renderHomePage(selfHost, kv) {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex,nofollow">
 <title>Universal Mirror Proxy </title>
 <style>
 :root{--bg:#0f1117;--card:#1a1d27;--card2:#1e2235;--border:#2a2d3e;--accent:#5b8af5;--accent2:#4ade80;--text:#e2e8f0;--muted:#8892a4;--code-bg:#0d1117;--danger:#f87171;--warn:#fbbf24}
@@ -798,7 +1419,8 @@ code{background:var(--code-bg);border:1px solid var(--border);border-radius:4px;
 
   <!-- 统计面板 -->
   <div class="stats-panel">
-    <h2><span class="status-dot"></span>拉取统计 <span style="font-size:.75rem;color:var(--muted);font-weight:400" id="update-time"></span></h2>
+    <h2><span class="status-dot"></span>拉取统计 <span style="font-size:.75rem;color:var(--muted);font-weight:400" id="update-time"></span>
+      <a href="/api/diag" style="margin-left:auto;font-size:.72rem;font-weight:400;color:var(--accent);text-decoration:none">上游健康诊断 →</a></h2>
     <div id="stats-content"><p class="loading">加载统计数据…</p></div>
   </div>
 
@@ -864,6 +1486,8 @@ function renderStats(data) {
   // 优先用 images 维度累加的 totalImagePulls（最准确，不受 daily 历史字段缺失影响）
   const totalPulls = data.totalImagePulls ?? data.days.reduce((s, d) => s + (d.pulls || d.byEvent?.manifest || 0), 0);
   const totalErrors = data.days.reduce((s, d) => s + (d.errors || 0), 0);
+  // 429 单独统计：它几乎都是上游 Docker Hub 按共享出口 IP 限流，不是本站故障
+  const totalRateLimited = data.totalRateLimited ?? data.days.reduce((s, d) => s + (d.rateLimited || 0), 0);
 
   // 平台汇总（7天）
   const platformTotals = {};
@@ -900,6 +1524,7 @@ function renderStats(data) {
       <div class="kpi"><div class="kpi-val">\${today.total||0}</div><div class="kpi-label">今日请求</div></div>
       <div class="kpi"><div class="kpi-val">\${totalPulls}</div><div class="kpi-label">7天镜像拉取</div></div>
       <div class="kpi"><div class="kpi-val" style="color:\${totalErrors>0?'var(--danger)':'var(--accent2)'}">\${totalErrors}</div><div class="kpi-label">7天错误数</div></div>
+      <div class="kpi"><div class="kpi-val" style="color:\${totalRateLimited>0?'var(--warn)':'var(--accent2)'}" title="各上游返回 429 的累计次数（命中限流会自动切到其他上游，所以拉取通常仍会成功）">\${totalRateLimited}</div><div class="kpi-label">7天上游限流</div></div>
     </div>
     <div class="chart-row">
       <div class="chart-box">

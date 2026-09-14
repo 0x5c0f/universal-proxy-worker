@@ -6,7 +6,8 @@
 
 - **多平台支持**：一个 Worker 覆盖主流镜像源
 - **子域名路由**：每个平台独立子域名，Docker 可直接配置 `registry-mirrors`，无需修改 pull 命令
-- **拉取统计**：基于 KV 持久化存储，首页实时展示请求量、镜像拉取排行、失败统计
+- **Docker Hub 限流对抗**：多上游自动故障转移 + manifest 边缘缓存 + 可选账号提额，解决 CF 共享出口 IP 导致的 429
+- **拉取统计**：基于 KV 持久化存储，首页实时展示请求量、镜像拉取排行、失败/限流统计
 - **零运维**：部署在 Cloudflare 边缘网络，自动 HTTPS，全球加速
 - **免费运行**：CF Workers 免费计划每日 10 万次请求，KV 1000 次写入，个人使用完全够用
 
@@ -157,16 +158,93 @@ https://gh.your-domain.com/raw/<owner>/<repo>/<branch>/<path>
 https://gh.your-domain.com/<owner>/<repo>/archive/refs/heads/main.zip
 ```
 
+## 🚨 Docker 频繁 429 的原因与处理
+
+### 先分清是哪种 429
+
+```bash
+curl -s https://docker.your-domain.com/api/diag | jq
+```
+
+| 现象 | 原因 | 处理 |
+|------|------|------|
+| 响应体是 `<html>` 且带 `error 1027` | CF 免费计划 10 万次/天用完了 | 等次日恢复，或升级 Workers 付费版（$5/月 = 1000 万次） |
+| 响应体是 `{"errors":[{"code":"TOOMANYREQUESTS"}]}` | **Docker Hub 限流**（绝大多数情况） | 见下文 |
+| `x-mirror-error: all-upstreams-failed` | 所有上游都不可用 | 看 `/api/diag` 里哪个上游 `ok:false` |
+
+### 为什么 Docker Hub 会一直 429
+
+Cloudflare Workers 的出口 IP 是**全体 CF 用户共享的**。实测 Docker Hub 返回：
+
+```
+HTTP/2 429
+docker-ratelimit-source: 2a06:98c0:3600::   ← CF 的共享出口 IPv6 段
+ratelimit-limit: 100;w=3600
+ratelimit-remaining: 0;w=3600
+```
+
+匿名 pull 额度是 **100 次/小时，按源 IP 计**。全世界所有用 CF Workers 做 Docker 代理的人都在抢这一个配额，所以它常年是 0，**跟你的代码无关**。
+
+另外：**只有 manifest 请求会被限流**，blob（镜像层）不计入 pull 额度，一直是正常的。所以一次 pull 会死在“解析 manifest”这一步。
+
+### 本项目的三层防御
+
+1. **manifest 边缘缓存**（最有效）
+   - digest 寻址的 manifest 内容不可变 → 缓存 30 天，命中后完全不回源
+   - tag manifest → 缓存 5 分钟新鲜期，存 7 天
+   - 上游依然 429 时，用旧缓存兜底（`x-mirror-cache: STALE`）—— 你看到的永远是镜像，不是 429
+2. **上游故障转移**
+   - 默认顺序：`registry-1.docker.io` → `docker.m.daocloud.io` → `docker.1ms.run`
+   - 命中 429/403/5xx/超时的上游进入冷却期（429 冷却 10 分钟）自动跳过
+   - 上游之间的 token 不通用，Worker 会自己解析 `WWW-Authenticate` 并申请 token
+3. **可选：Docker Hub 账号提额**（推荐配上）
+
+```bash
+# 生成 token：https://hub.docker.com/settings/security → New Access Token
+wrangler secret put DOCKERHUB_USERNAME
+wrangler secret put DOCKERHUB_TOKEN
+```
+
+认证后额度按**账号**计（Personal 200 次/6h），不再和其他 CF 用户抢共享 IP。配上账号后，官方上游会恢复可用；没配也不影响使用（自动走镜像上游）。
+
+### 怎么确认当前走的是哪个上游
+
+每次响应的头里都有：
+
+```
+x-mirror-upstream: daocloud      # 本次由哪个上游提供服务
+x-mirror-cache:    HIT           # HIT / MISS / STALE / BYPASS
+x-mirror-cooldown: dockerhub:412s,daocloud:0s   # 全部失败时给出冷却剩余时间
+```
+
+```bash
+curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json' \
+  https://docker.your-domain.com/v2/library/nginx/manifests/latest | grep x-mirror
+```
+
+### 调整上游顺序
+
+不用改代码，在 `wrangler.toml` 的 `[vars]` 里加：
+
+```toml
+DOCKERHUB_UPSTREAMS = "docker.m.daocloud.io,registry-1.docker.io"
+```
+
+> 镜像上游都是第三方服务，随时可能失效。某个上游挂了不用管（会自动进冷却期），也可以直接用上面的变量把它摘掉。
+
 ## 📊 统计面板
 
 部署完成后访问任意子域名根路径（如 `https://docker.your-domain.com`）即可看到统计面板，包含：
 
 - 近 7 天请求量趋势图
-- 今日 / 7 天总请求数、镜像拉取次数、错误数
+- 今日 / 7 天总请求数、镜像拉取次数、错误数、限流数（429）
 - 各平台流量分布
 - 镜像拉取 Top 8（含失败标记）
 
 统计面板每 30 秒自动刷新，数据持久化存储在 KV，保留 30 天。
+统计采用内存聚合 + 15 秒批量落盘，避免把免费额度的 1000 次 KV 写打满。
+
+> 排查用的两个接口：`/api/diag`（实时探测各上游 + 限流响应头）、`/api/debug`（dump KV 原始数据）。
 
 ## 🔍 实时日志
 
@@ -196,6 +274,11 @@ k8sgcr: {
     auth:     "https://k8s.gcr.io",
     authService: "k8s.gcr.io",
   },
+  // 可选：配置上游链即可获得故障转移；留空时会由 upstream 自动生成单项列表
+  upstreams: [
+    { name: "k8sgcr", registry: "https://k8s.gcr.io", tokenUrl: "https://k8s.gcr.io/token", service: "k8s.gcr.io", primary: true },
+    { name: "k8sgcr-mirror", registry: "https://mirror.example.com", tokenUrl: "https://mirror.example.com/token", service: "mirror.example.com" },
+  ],
 },
 ```
 
@@ -208,8 +291,19 @@ k8sgcr: {
 ## ⚠️ 注意事项
 
 - 本项目仅供个人学习和合规使用，请勿用于违反相关服务条款的用途
-- CF Workers 免费计划每日 10 万次请求上限，超出后次日自动恢复，不产生额外费用
+- CF Workers 免费计划每日 10 万次请求上限，超出后返回 429（`error 1027`），次日自动恢复，不产生额外费用。一次 `docker pull` 大约消耗 5~40 次请求，所以这个额度适合个人/小团队使用
+- Docker Hub 会对 CF Worker 的共享出口 IP 做限流（见上文），这是结构性问题；本项目已用缓存 + 故障转移 + 账号提额三层防御，但仍建议有条件时配置 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`
 - `workers.dev` 默认域名在中国大陆可能受 SNI 阻断影响，建议使用自定义域名
+
+## 🧪 回归测试
+
+限流故障转移、stale-if-error、冷却期这些分支没法靠真实上游稳定复现，项目自带一个 mock 上游的测试：
+
+```bash
+node test/mirror-failover.test.mjs
+```
+
+它会用假的上游驱动真实的 worker 代码（不联网），覆盖 26 个用例：多上游故障转移、429 冷却、缓存命中/变体隔离/digest 永久缓存、过期兜底、客户 token 不被转发给镜像上游、blob 单跳 302、token 自管理、npm/pypi 改写等。改完上游列表或缓存逻辑后跑一下再部署。
 
 ## 📄 License
 
