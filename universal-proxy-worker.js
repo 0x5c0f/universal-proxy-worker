@@ -82,8 +82,28 @@ const REGISTRY_CONFIGS = {
         service:  "docker.1ms.run",
       },
     ],
-    // blob（镜像层）默认 302 让 Docker 客户端直连上游 CDN，最省 CPU
-    // 客户端访问不了上游 CDN（例如 CloudFront 被墙）时改成 true，由 Worker 流式中转
+    // ── blob（镜像层）取源 ──────────────────────────────
+    // 这里结论是实测出来的，过程很反直觉，别想当然：
+    //
+    //  容器层占一次 pull 99% 的流量，而它的下载地址由上游 302 决定。
+    //  镜像类上游（daocloud / 1ms）是按“请求方位置”做 CDN 调度的，
+    //  而请求方是 Worker（CF 海外出口）而不是你的客户端，所以：
+    //    · 国内客户端直问 daocloud → 拿到 R2 地址（快）
+    //    · Worker 问 daocloud      → 拿到 production.cloudfront.docker.com（国内不可用）
+    //  也就是说“blob 交给镜像上游 302 给客户端”这条路在 CN 是走不通的。
+    //
+    //  国内实测（同一个 15.5MB 层，三轮）：
+    //    客户端直连 CloudFront              24KB/s、然后两次连接重置   ✗
+    //    客户端直连 1ms 的 CDN（CF 反代）    32KB/s / 817KB/s / 23KB/s  ✗ 抖动极大
+    //    客户端直连 daocloud 的 R2           1.10 / 1.00 / 1.14 MB/s    ✓（但 Worker 拿不到这个地址）
+    //    Worker 中转（源=官方，CF 骨干到 CloudFront）  1.06~1.31 MB/s，整层实测 2.1MB/s ✓✓
+    //
+    //  所以 CN 场景下推荐 PROXY_BLOBS=true：客户端只和 CF 边缘打交道（它本来就连得快），
+    //  且整层 sha256 已验证与 digest 一致。取源顺序保持和 manifest 一致（官方优先），
+    //  因为 CF 骨干到 CloudFront 很快，不需要再绕第三方。
+    //  需要微调时用环境变量：BLOB_UPSTREAMS="docker.m.daocloud.io"
+    //
+    // blob 默认 302 让 Docker 客户端直连上游 CDN（海外用户设 PROXY_BLOBS=false 更省资源）
     proxyBlobs: false,
   },
 
@@ -681,18 +701,30 @@ function markCooldown(up, ms, reason, ctx) {
   }
 }
 
-// 上游候选列表：支持环境变量覆盖顺序，并跳过冷却中的上游
-async function pickUpstreams(config, env, ctx) {
-  let list = (config.upstreams || []).slice();
-  const override = config.name === "dockerhub" && env ? env.DOCKERHUB_UPSTREAMS : null;
-  if (override) {
-    const picked = [];
-    for (const token of String(override).split(",").map((s) => s.trim()).filter(Boolean)) {
-      const hit = list.find((u) => u.name === token || new URL(u.registry).host === token);
-      if (hit && !picked.includes(hit)) picked.push(hit);
-    }
-    if (picked.length) list = picked;
+// 解析取源顺序：
+//   默认：dockerhub → daocloud → 1ms（manifest 和 blob 一致）
+//   可用环境变量覆盖（严格模式，只试列表里的）：
+//     DOCKERHUB_UPSTREAMS / BLOB_UPSTREAMS（逗号分隔的 name 或 host）
+function resolveUpstreamList(config, env, kind) {
+  const all = (config.upstreams || []).slice();
+  const isBlob = kind === "blobs";
+  const override = config.name === "dockerhub" && env
+    ? (isBlob ? env.BLOB_UPSTREAMS : env.DOCKERHUB_UPSTREAMS)
+    : null;
+  if (!override) return all;
+
+  const names = String(override).split(",").map((s) => s.trim()).filter(Boolean);
+  const picked = [];
+  for (const token of names) {
+    const hit = all.find((u) => u.name === token || new URL(u.registry).host === token);
+    if (hit && !picked.includes(hit)) picked.push(hit);
   }
+  return picked.length ? picked : all;
+}
+
+// 上游候选列表：按用途排好序，并跳过冷却中的上游
+async function pickUpstreams(config, env, ctx, kind) {
+  const list = resolveUpstreamList(config, env, kind);
   // 进程内冷却 + 同机房共享冷却，两者任一命中就跳过
   const cooling = await Promise.all(list.map(async (u) => {
     if (cooldownRemaining(u) > 0) return true;
@@ -940,7 +972,8 @@ async function handleDocker(request, url, strippedPath, config, selfHost, env, c
 
   // 只有 GET/HEAD 做故障转移：PUT/POST/PATCH 是 push 请求，重试可能写坏仓库
   const canFailover = request.method === "GET" || request.method === "HEAD";
-  const candidates = await pickUpstreams(config, env, ctx);
+  // blob 和 manifest 用不同的取源顺序（见 REGISTRY_CONFIGS.dockerhub.blobUpstreams 注释）
+  const candidates = await pickUpstreams(config, env, ctx, isBlob ? "blobs" : "manifests");
   const list = canFailover ? candidates : candidates.slice(0, 1);
 
   // 记录“被上游限流”的次数：即使故障转移后最终返回 200，也要让首页能看到
@@ -995,8 +1028,9 @@ async function handleDocker(request, url, strippedPath, config, selfHost, env, c
       firstError = firstError || resp;
       continue;
     }
-    // 404 可能只是这个镜像上游没同步，继续试下一个
-    if (resp.status === 404 && list.length > 1) {
+    // 404 可能只是这个镜像上游没同步，继续试下一个；
+    // blob 的 401 同理（镜像可能拒绝代理某个仓库），而 blob 是内容寻址的，换源无风险
+    if (list.length > 1 && (resp.status === 404 || (isBlob && resp.status === 401))) {
       firstError = firstError || resp;
       continue;
     }
@@ -1082,8 +1116,14 @@ async function handleDockerToken(request, url, config, env) {
 // 诊断端点：实时探测每个 Docker Hub 上游，把限流响应头原样返回
 //   用法：curl https://docker.51ac.cc/api/diag
 //   （每次调用会在各上游产生 1 次 hello-world manifest 请求）
+//
+// 加 ?repo=library/nginx&blob=sha256:xxx 可以额外探测“各上游交给 Worker 的 blob CDN 是哪个”：
+//   curl 'https://docker.51ac.cc/api/diag?repo=library/nginx&blob=sha256:xxx'
+//   这个很重要：镜像类上游会按“请求方地理位置”返回不同 CDN，Worker 在海外拿到的
+//   可能是指向 CloudFront 的地址（国内不可用），而客户端直接问却是另一个 CDN。
 async function handleDiagApi(url, env) {
   const repo = url.searchParams.get("repo") || "library/hello-world";
+  const blobDigest = url.searchParams.get("blob");
   const accept = "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json";
   const results = [];
 
@@ -1110,6 +1150,25 @@ async function handleDiagApi(url, env) {
         "x-ratelimit-limit", "x-ratelimit-remaining", "retry-after",
       ]);
       try { if (resp.body) await resp.body.cancel(); } catch (_) {}
+
+      // 额外探测 blob：只看 302 指向哪个 CDN（不把预签名 URL 整个回显）
+      if (blobDigest) {
+        const token = await obtainUpstreamToken(up, repo, null, env);
+        const bh = { Accept: "*/*" };
+        if (token) bh.Authorization = "Bearer " + token;
+        try {
+          const br = await fetch(`${up.registry}/v2/${repo}/blobs/${blobDigest}`, {
+            headers: bh,
+            redirect: "manual",
+            signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS.blobRedirect),
+          });
+          const loc = br.headers.get("Location");
+          row.blob = { status: br.status, cdnHost: loc ? new URL(loc, up.registry).host : null };
+          try { if (br.body) await br.body.cancel(); } catch (_) {}
+        } catch (e) {
+          row.blob = { error: e.message };
+        }
+      }
     } catch (e) {
       row.error = e.message;
     }
@@ -1119,8 +1178,11 @@ async function handleDiagApi(url, env) {
   return new Response(JSON.stringify({
     ts: new Date().toISOString(),
     repo,
+    blobDigest: blobDigest || null,
     dockerHubAuth: !!(env && env.DOCKERHUB_USERNAME),
     upstreamOverride: (env && env.DOCKERHUB_UPSTREAMS) || null,
+    blobOverride: (env && env.BLOB_UPSTREAMS) || null,
+    proxyBlobs: String((env && env.PROXY_BLOBS) || "") === "true",
     upstreams: results,
   }, null, 2), {
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },

@@ -194,18 +194,53 @@ ratelimit-remaining: 0;w=3600
    - tag manifest → 缓存 5 分钟新鲜期，存 7 天
    - 上游依然 429 时，用旧缓存兜底（`x-mirror-cache: STALE`）—— 你看到的永远是镜像，不是 429
 2. **上游故障转移**
-   - 默认顺序：`registry-1.docker.io` → `docker.m.daocloud.io` → `docker.1ms.run`
-   - 命中 429/403/5xx/超时的上游进入冷却期（429 冷却 10 分钟）自动跳过
+   - manifest 默认顺序：`registry-1.docker.io` → `docker.m.daocloud.io` → `docker.1ms.run`
+   - 命中 429/403/5xx/超时的上游进入冷却期（429 冷却 10 分钟）自动跳过；
+     冷却状态写入 Cache API，同一个机房内的多个 isolate 共享，不会反复撞墙
    - 上游之间的 token 不通用，Worker 会自己解析 `WWW-Authenticate` 并申请 token
-3. **可选：Docker Hub 账号提额**（推荐配上）
+3. **blob 走 Worker 中转**（`PROXY_BLOBS=true`，CN 必开）
+   一次 pull 里 99% 的流量是镜像层（blob），而层的下载地址是上游 302 给的。
+   实测发现镜像类上游是**按“请求方位置”调度 CDN 的，而请求方是 Worker（CF 海外出口），不是你的客户端**：
+
+   - 国内客户端直接问 daocloud → 拿到 `image-mirror.r2.daocloud.vip`（快）
+   - Worker 问 daocloud → 拿到 `production.cloudfront.docker.com`（国内不可用）
+
+   所以“让镜像上游直接 302 给客户端”在 CN 是走不通的（拿到的是 CloudFront）。国内实测
+   （同一个 15.5MB 层，各跑三轮）：
+
+   | 下载路径 | 实测 | 结论 |
+   |---|---|---|
+   | 客户端直连 CloudFront | 24KB/s，随后两次连接重置 | ✗ 不可用 |
+   | 客户端直连 1ms 的 CDN（CF 反代） | 32KB/s / 817KB/s / 23KB/s | ✗ 抖动极大 |
+   | 客户端直连 daocloud 的 R2 | 1.10 / 1.00 / 1.14 MB/s | ✓（但 Worker 拿不到这个地址）|
+   | **Worker 中转（源=官方）** | **1.06~1.31 MB/s，整层实测 2.1MB/s** | ✓✓ 推荐 |
+
+   中转后客户端只和 CF 边缘打交道（它本来就连得快），源侧走 CF 骨干到 CloudFront，
+   两边都不经过 CN 的出境瓶颈。已做完整性校验：完整拉一个 15.5MB 层，
+   `sha256` 与请求的 digest **完全一致**。Range/断点续传也正常（206 + `Content-Range`）。
+
+   > 海外用户可设 `PROXY_BLOBS = "false"`：客户端直连 CDN 更快也省 Worker 资源。
+   > 想微调 blob 取源：`BLOB_UPSTREAMS = "docker.m.daocloud.io"`（严格模式）。
+4. **可选：Docker Hub 账号提额**（建议配上）
 
 ```bash
-# 生成 token：https://hub.docker.com/settings/security → New Access Token
-wrangler secret put DOCKERHUB_USERNAME
-wrangler secret put DOCKERHUB_TOKEN
+# 生成 token：https://app.docker.com/ → 右上角头像 → Account settings
+#            → Personal access tokens → Generate new token（权限选 Read）
+wrangler secret put DOCKERHUB_USERNAME   # Docker ID（用户名），不是注册邮箱
+wrangler secret put DOCKERHUB_TOKEN      # 刚生成的 PAT
 ```
 
-认证后额度按**账号**计（Personal 200 次/6h），不再和其他 CF 用户抢共享 IP。配上账号后，官方上游会恢复可用；没配也不影响使用（自动走镜像上游）。
+配上后额度按**账号**计，不再和其他 CF 用户抢共享 IP。本项目线上实测（2026-09）：
+
+```
+配置前: docker-ratelimit-source: 2a06:98c0:3600::   ← CF 共享出口 IP
+        ratelimit-limit: 100;w=3600  ratelimit-remaining: 0
+配置后: docker-ratelimit-source: 0x5c0f             ← 账号
+        ratelimit-limit: 200;w=3600  ratelimit-remaining: 199
+```
+
+即认证额度确实按账号计（不是按 IP），配置后官方上游恢复可用。
+不配也不影响使用（自动走镜像上游）。
 
 ### 怎么确认当前走的是哪个上游
 
@@ -222,12 +257,23 @@ curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json' \
   https://docker.your-domain.com/v2/library/nginx/manifests/latest | grep x-mirror
 ```
 
-### 调整上游顺序
+### 调整取源顺序
 
 不用改代码，在 `wrangler.toml` 的 `[vars]` 里加：
 
 ```toml
-DOCKERHUB_UPSTREAMS = "docker.m.daocloud.io,registry-1.docker.io"
+# manifest 顺序（一般不需要动）
+DOCKERHUB_UPSTREAMS = "registry-1.docker.io,docker.m.daocloud.io"
+# blob 顺序（默认与 manifest 一致；中转模式下官方源最快，不建议改）
+# BLOB_UPSTREAMS = "docker.m.daocloud.io,docker.1ms.run,registry-1.docker.io"
+```
+
+排查利器：`/api/diag` 能直接告诉你每个上游当前的真实状态，包括**它会把 blob 交给哪个 CDN**
+（这正是上面那个反直觉问题的定位手段）：
+
+```bash
+curl -s 'https://docker.51ac.cc/api/diag?repo=library/nginx&blob=sha256:<任一层digest>' | jq
+# 输出里每个上游带 blob.cdnHost，并回显当前 proxyBlobs / 各项覆盖变量
 ```
 
 > 镜像上游都是第三方服务，随时可能失效。某个上游挂了不用管（会自动进冷却期），也可以直接用上面的变量把它摘掉。
@@ -292,7 +338,8 @@ k8sgcr: {
 
 - 本项目仅供个人学习和合规使用，请勿用于违反相关服务条款的用途
 - CF Workers 免费计划每日 10 万次请求上限，超出后返回 429（`error 1027`），次日自动恢复，不产生额外费用。一次 `docker pull` 大约消耗 5~40 次请求，所以这个额度适合个人/小团队使用
-- Docker Hub 会对 CF Worker 的共享出口 IP 做限流（见上文），这是结构性问题；本项目已用缓存 + 故障转移 + 账号提额三层防御，但仍建议有条件时配置 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`
+- Docker Hub 会对 CF Worker 的共享出口 IP 做限流（见上文），这是结构性问题；本项目已用缓存 + 故障转移 + 账号提额三层防御，配上 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` 后官方上游可恢复可用
+- 镜像层的下载路径要特别注意：**CN 用户必须开 `PROXY_BLOBS=true`**，否则客户端会被上游 302 到国内不可用的 CloudFront（详见上文实测）
 - `workers.dev` 默认域名在中国大陆可能受 SNI 阻断影响，建议使用自定义域名
 
 ## 🧪 回归测试

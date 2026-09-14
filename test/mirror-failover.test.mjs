@@ -98,6 +98,7 @@ globalThis.fetch = async (input, init = {}) => {
     });
   }
   if (mode === "servererror") return json("upstream boom", 503);
+  if (mode === "forbidden-401") return json("mirror refuses this repo", 401, { "WWW-Authenticate": CHALLENGES[host] });
   if (mode === "neterror") throw new TypeError("Network connection lost");
 
   switch (host) {
@@ -288,12 +289,35 @@ await test("客户端 token 有效时优先用客户端的（支持 docker login
 });
 
 console.log("\n【blob 路径】");
-await test("blob → 单跳 302 到 CDN", async () => {
-  modes["registry-1.docker.io"] = "ratelimited";
+await test("blob 默认走官方（302 模式），单跳无多余 HEAD 子请求", async () => {
   const r = await req("/v2/library/nginx/blobs/sha256:6310eb16bf4251731feab01e8f633bf5e2d75a657ccad97f420b1f83cce457be");
   assert.equal(r.status, 302);
-  assert.equal(r.headers.get("Location"), CDN["docker.m.daocloud.io"]);
-  assert.equal(calls.filter((c) => c.host === "docker.m.daocloud.io").length, 2, "1 次 401 + 1 次带 token，无多余 HEAD 子请求");
+  assert.equal(r.headers.get("Location"), CDN["registry-1.docker.io"]);
+  assert.equal(r.headers.get("x-mirror-upstream"), "dockerhub");
+  assert.equal(calls.filter((c) => c.host === "registry-1.docker.io").length, 2, "1 次 401 + 1 次带 token");
+  assert.equal(calls.filter((c) => c.host === "docker.m.daocloud.io").length, 0, "官方可用时不该绕第三方");
+});
+
+await test("manifest 顺序不受影响：仍优先官方", async () => {
+  const r = await req("/v2/library/nginx/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-mirror-upstream"), "dockerhub");
+  assert.equal(calls[0].host, "registry-1.docker.io");
+});
+
+await test("blob：指定镜像优先时，镜像没有该 blob（401/404）会回退到官方", async () => {
+  modes["docker.m.daocloud.io"] = "forbidden-401";
+  const r = await req("/v2/library/nginx/blobs/sha256:deadbeef", {}, "docker.51ac.cc", { BLOB_UPSTREAMS: "daocloud,dockerhub" });
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.get("x-mirror-upstream"), "dockerhub", "最后应回退到官方");
+  assert.equal(r.headers.get("Location"), CDN["registry-1.docker.io"]);
+});
+
+await test("BLOB_UPSTREAMS 可覆盖 blob 取源顺序", async () => {
+  const r = await req("/v2/library/nginx/blobs/sha256:deadbeef", {}, "docker.51ac.cc", { BLOB_UPSTREAMS: "daocloud" });
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.get("x-mirror-upstream"), "daocloud");
+  assert.ok(!calls.some((c) => c.host === "registry-1.docker.io"), "严格模式：不该再碰官方");
 });
 
 await test("Range 头透传给上游（断点续传）", async () => {
