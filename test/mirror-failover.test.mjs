@@ -481,6 +481,15 @@ await test("gh 子域的 /raw/ 别名等价", async () => {
   assert.equal(calls[0].host, "raw.githubusercontent.com");
 });
 
+await test("raw 两种写法共用同一份边缘缓存（不重复存储）", async () => {
+  await req("/torvalds/linux/master/README", {}, "raw.51ac.cc");
+  const before = calls.length;
+  const r = await req("/raw/torvalds/linux/master/README", {}, "gh.51ac.cc");
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-mirror-cache"), "HIT", "换一种写法应命中同一缓存");
+  assert.equal(calls.length, before, "不应回源");
+});
+
 await test("Release 资产保持 302 直连（不占 Worker 带宽）", async () => {
   const r = await req("/cli/cli/releases/download/v2.40.1/x.tar.gz", {}, "gh.51ac.cc");
   assert.equal(r.status, 302);
