@@ -487,6 +487,21 @@ await test("Release 资产保持 302 直连（不占 Worker 带宽）", async ()
   assert.match(r.headers.get("Location"), /release-assets\.githubusercontent\.com/);
 });
 
+console.log("\n【扫描器防护 / 统计口径】");
+await test("扫描器路径直接 404，不打上游", async () => {
+  const r = await req("/.env", {}, "gh.51ac.cc");
+  assert.equal(r.status, 404);
+  assert.equal(calls.length, 0, "不应该产生任何上游请求");
+});
+
+await test("github 文件下载不计入拉取统计（避免扫描器污染）", async () => {
+  await req("/raw/torvalds/linux/master/README", {}, "gh.51ac.cc", { MIRROR_STATS: kv });
+  const r = await req("/api/stats", {}, "docker.51ac.cc", { MIRROR_STATS: kv });
+  const j = await r.json();
+  assert.equal(j.today.total, 0, "github-file 不应计入今日请求数");
+  assert.equal(j.today.errors, 0);
+});
+
 console.log("\n【路由 / 其它】");
 await test("/v2/ 探活：401 且 realm 被改写回自己的 /token", async () => {
   const r = await req("/v2/");

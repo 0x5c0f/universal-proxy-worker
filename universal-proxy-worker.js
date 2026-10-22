@@ -434,10 +434,12 @@ async function flushStats(kv) {
 async function recordStats(kv, event) {
   if (!kv || !event) return;
 
-  // 只统计有意义的事件，跳过内部解析和低价值高频事件
-  // manifest-digest: Docker 内部 multi-arch 二次解析，不是用户行为
-  // blob / auth: 频率极高，且 blob 完全不计入“拉取”语义
-  const SKIP_EVENTS = new Set(["manifest-digest", "blob", "auth"]);
+  // 只统计有意义的事件
+  //   manifest-digest: Docker 内部 multi-arch 二次解析，不是用户行为
+  //   blob / auth: 频率极高，且 blob 完全不计入“拉取”语义
+  //   github-file: 文件下载代理，常被扫描器刷（实测一天 276 次里 270 次是 4xx），
+  //               计进来只会把首页的 total/errors 全污染掉；仍然保留 console 日志
+  const SKIP_EVENTS = new Set(["manifest-digest", "blob", "auth", "github-file"]);
   if (SKIP_EVENTS.has(event.event)) return;
 
   bufferStats(event);
@@ -477,6 +479,11 @@ export default {
     // /api/debug → 直接dump KV原始数据，用于排查统计问题
     if (url.pathname === "/api/debug") {
       return handleDebugApi(env.MIRROR_STATS);
+    }
+
+    // 扫描器探测路径：不打上游直接 404（省子请求，也不污染统计）
+    if (isJunkPath(url.pathname)) {
+      return new Response("Not Found", { status: 404 });
     }
 
     // 路由匹配
@@ -684,6 +691,21 @@ async function handleDebugApi(kv) {
       status: 500, headers: { "Content-Type": "application/json" }
     });
   }
+}
+
+// 常见扫描器探测路径：直接 404，不打上游。
+// 理由：① 省子请求；② 这类流量会推高 GitHub 对我们共享出口 IP 的滥用计数（实测触发 429）；
+// ③ 让统计只反映真实使用。真正合法的路径都是 /v2/...（docker）或 /<owner>/<repo>/...（github），
+// 不会以这些根级探测前缀开头。
+const JUNK_PATH_PREFIXES = [
+  "/.env", "/.git/", "/.aws/", "/.ds_store", "/wp-admin", "/wp-login",
+  "/wp-content", "/phpmyadmin", "/xmlrpc.php", "/actuator/", "/hnap1",
+  "/vendor/phpunit", "/cgi-bin/", "/solr/", "/console/", "/boaform/",
+];
+
+function isJunkPath(pathname) {
+  const p = pathname.toLowerCase();
+  return JUNK_PATH_PREFIXES.some((prefix) => p.startsWith(prefix));
 }
 
 // 根据请求路径提取有意义的日志/统计字段
