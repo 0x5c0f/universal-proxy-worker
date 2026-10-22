@@ -22,7 +22,8 @@
 | Quay.io | `quay.your-domain.com` | Red Hat 系镜像加速 |
 | npm Registry | `npm.your-domain.com` | npm / yarn / pnpm 加速 |
 | PyPI | `pypi.your-domain.com` | pip 加速 |
-| GitHub 文件 | `gh.your-domain.com` | Release 附件 / Raw 文件下载加速 |
+| GitHub 文件 | `gh.your-domain.com` | Release 附件 / 源码归档 / Raw（`/raw/` 别名）|
+| GitHub Raw | `raw.your-domain.com` | raw.githubusercontent.com（纯域名替换）|
 
 ## 🚀 部署
 
@@ -91,6 +92,7 @@ id = "你的 namespace id"
 | `npm` | CNAME | `your-domain.com` | 🟠 已代理 |
 | `pypi` | CNAME | `your-domain.com` | 🟠 已代理 |
 | `gh` | CNAME | `your-domain.com` | 🟠 已代理 |
+| `raw` | CNAME | `your-domain.com` | 🟠 已代理 |
 
 > CNAME 内容填什么不重要，请求会被 Worker Route 拦截，橙云才是关键。
 
@@ -148,15 +150,23 @@ pip config set global.trusted-host pypi.your-domain.com
 ### GitHub 文件下载
 
 ```bash
-# Release 附件：把 github.com 替换为 gh.your-domain.com
-https://gh.your-domain.com/<owner>/<repo>/releases/download/<tag>/<file>
+# Raw 文件：直接把 raw.githubusercontent.com 换成 raw.your-domain.com
+# （实测 raw.githubusercontent.com 国内直连基本不可用，这条是刚需）
+https://raw.your-domain.com/<owner>/<repo>/<branch>/<path>
 
-# Raw 文件
+# 等价的别名写法（不需要额外 DNS）
 https://gh.your-domain.com/raw/<owner>/<repo>/<branch>/<path>
+
+# Release 附件：把 github.com 换成 gh.your-domain.com
+https://gh.your-domain.com/<owner>/<repo>/releases/download/<tag>/<file>
 
 # 源码归档
 https://gh.your-domain.com/<owner>/<repo>/archive/refs/heads/main.zip
 ```
+
+> raw 小文件（≤2MB）会进边缘缓存，重复拉同一个脚本/配置几乎是秒回；
+> Release 资产与归档实测国内直连就很快（release-assets 2.2MB/s、codeload 5MB/s），
+> 所以保持 302 直连、不过 Worker 中转。
 
 ## 🚨 Docker 频繁 429 的原因与处理
 
@@ -280,17 +290,24 @@ curl -s 'https://docker.51ac.cc/api/diag?repo=library/nginx&blob=sha256:<任一�
 
 ## 📊 统计面板
 
-部署完成后访问任意子域名根路径（如 `https://docker.your-domain.com`）即可看到统计面板，包含：
+部署完成后访问任意子域名根路径（如 `https://docker.your-domain.com`）即可看到统计面板：
 
-- 近 7 天请求量趋势图
-- 今日 / 7 天总请求数、镜像拉取次数、错误数、限流数（429）
-- 各平台流量分布
-- 镜像拉取 Top 8（含失败标记）
+**今日视图**（默认）
+- 今日镜像拉取次数 / 今日请求数 / 今日错误 / 今日上游限流
+- 今日镜像拉取 Top 8（含失败标记）
+- **最近拉取**：按最后拉取时间倒序的镜像列表（“3 分钟前”这种）
 
-统计面板每 30 秒自动刷新，数据持久化存储在 KV，保留 30 天。
-统计采用内存聚合 + 15 秒批量落盘，避免把免费额度的 1000 次 KV 写打满。
+**近 7 天视图**
+- 近 7 天请求量趋势图、平台分布
+- 近 7 天拉取/请求/错误/限流汇总，镜像 Top 8 可一键切回近 7 天
 
-> 排查用的两个接口：`/api/diag`（实时探测各上游 + 限流响应头）、`/api/debug`（dump KV 原始数据）。
+**存储方式**（重要）
+- 统计按天分桶：`stats:daily:{date}`、`stats:v2:img:{date}`、`stats:v2:pkg:{date}`
+- 每类每天只占 1 个 key，**TTL 固定 8 天，过期自动清除**，不会像早期版本那样永久累计
+- 写入采用内存聚合 + 15 秒批量落盘（免费额度只有 1000 写/天）
+- `/api/stats` 结果在边缘缓存 20 秒，避免首页轮询把你的 10 万次/天 KV 读额度吃掉
+
+> 排查用的接口：`/api/diag`（实时探测各上游 + 限流响应头）、`/api/debug`（dump 原始分桶数据 + 旧版遗留 key 数量）。
 
 ## 🔍 实时日志
 

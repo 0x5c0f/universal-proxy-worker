@@ -85,6 +85,11 @@ zone_name = "your-domain.com"
 pattern = "gh.your-domain.com/*"
 zone_name = "your-domain.com"
 
+# GitHub raw 文件（raw.githubusercontent.com → raw.your-domain.com）
+[[routes]]
+pattern = "raw.your-domain.com/*"
+zone_name = "your-domain.com"
+
 # ── KV 统计存储 ───────────────────────────────────────────
 # 执行后填入 id：wrangler kv namespace create MIRROR_STATS
 

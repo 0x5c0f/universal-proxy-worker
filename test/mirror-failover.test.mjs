@@ -36,7 +36,19 @@ function ageCacheEntries(seconds) {
     cacheStore.set(k, { ...e, headers: [...h] });
   }
 }
-function reset() { calls = []; cacheStore.clear(); modes = {}; }
+// ── 内存 KV（统计测试用）──
+const kvStore = new Map();
+const kvPutOpts = [];
+const kv = {
+  async get(k) { return kvStore.has(k) ? kvStore.get(k) : null; },
+  async put(k, v, opts) { kvStore.set(k, v); kvPutOpts.push({ k, opts }); },
+  async delete(k) { kvStore.delete(k); },
+  async list({ prefix = "" } = {}) {
+    return { keys: [...kvStore.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true };
+  },
+};
+
+function reset() { calls = []; cacheStore.clear(); modes = {}; kvStore.clear(); kvPutOpts.length = 0; }
 
 // ── mock 上游 ──
 let calls = [];
@@ -112,6 +124,13 @@ globalThis.fetch = async (input, init = {}) => {
       if (url.includes("/openapi/v1/auth/token")) return json(JSON.stringify({ token: "tok-1ms", expires_in: 300 }));
       return registryResponse(host, url, headers, init);
     }
+    case "raw.githubusercontent.com":
+      return new Response("RAW-FILE\n", { status: 200, headers: { "Content-Type": "text/plain", "Content-Length": "9" } });
+    case "github.com":
+      if (url.includes("/releases/download/")) {
+        return new Response(null, { status: 302, headers: { Location: "https://release-assets.githubusercontent.com/x" } });
+      }
+      return new Response("<html>github</html>", { status: 200, headers: { "Content-Type": "text/html" } });
     case "pypi.org":
       return new Response('<html><a href="https://files.pythonhosted.org/packages/x.whl">x</a></html>', { status: 200, headers: { "Content-Type": "text/html", "Content-Length": "999" } });
     default:
@@ -396,6 +415,76 @@ await test("PyPI simple 页面改写下载链接", async () => {
   const r = await req("/simple/x/", {}, "pypi.51ac.cc");
   const body = await r.text();
   assert.ok(body.includes("pypi.51ac.cc"), "下载链接应改写到本站");
+});
+
+console.log("\n【统计：按天分桶 / 今日视图】");
+await test("manifest 事件写入按天分桶 key，不再产生永久累计 key", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  await req("/v2/library/nginx/manifests/latest", { headers: { Accept: ACC } }, "docker.51ac.cc", { MIRROR_STATS: kv });
+  const r = await req("/api/stats", {}, "docker.51ac.cc", { MIRROR_STATS: kv });
+  const j = await r.json();
+  const today = new Date().toISOString().slice(0, 10);
+  assert.equal(j.today.pulls, 1, "今日拉取应为 1");
+  assert.ok(j.today.images.some((i) => i.image === "library/nginx"));
+  assert.ok(kvStore.has(`stats:v2:img:${today}`), "应写入按天分桶 key");
+  assert.ok(![...kvStore.keys()].some((k) => k.startsWith("stats:image:")), "不应再写永久累计 key");
+  const imgPut = kvPutOpts.find((x) => x.k.startsWith("stats:v2:img:"));
+  assert.equal(imgPut.opts.expirationTtl, 60 * 60 * 24 * 8, "TTL 应为 8 天");
+});
+
+await test("今日 / 近7天 / 最近拉取 三个视图数据正确", async () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const yest = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const longAgo = new Date(Date.now() - 10 * 86400000).toISOString().slice(0, 10);
+  kvStore.set(`stats:v2:img:${today}`, JSON.stringify({ "library/redis": { t: 2, f: 0, r: 0, last: new Date().toISOString() } }));
+  kvStore.set(`stats:v2:img:${yest}`, JSON.stringify({ "library/nginx": { t: 1, f: 0, r: 0, last: new Date(Date.now() - 86400000).toISOString() } }));
+  kvStore.set(`stats:v2:img:${longAgo}`, JSON.stringify({ "library/old": { t: 9, f: 0, r: 0, last: new Date(Date.now() - 10 * 86400000).toISOString() } }));
+  kvStore.set(`stats:daily:${today}`, JSON.stringify({ total: 3, pulls: 2, byPlatform: { dockerhub: 3 }, byEvent: {}, errors: 0, rateLimited: 0 }));
+  kvStore.set(`stats:daily:${yest}`, JSON.stringify({ total: 1, pulls: 1, byPlatform: { dockerhub: 1 }, byEvent: {}, errors: 0, rateLimited: 0 }));
+
+  const r = await req("/api/stats", {}, "docker.51ac.cc", { MIRROR_STATS: kv });
+  const j = await r.json();
+  assert.deepEqual(j.today.images.map((i) => i.image), ["library/redis"], "今日榜不含昨天");
+  assert.deepEqual(j.images7d.map((i) => i.image).sort(), ["library/nginx", "library/redis"], "7天榜合并两天");
+  assert.equal(j.total7.pulls, 3);
+  assert.equal(j.recent[0].image, "library/redis", "最近拉取按时间倒序");
+  assert.ok(!j.images7d.some((i) => i.image === "library/old"), "超出保留期的数据不应出现");
+});
+
+await test("/api/stats 结果缓存 20s（避免首页轮询放大 KV 读）", async () => {
+  await req("/api/stats", {}, "docker.51ac.cc", { MIRROR_STATS: kv });
+  const before = kvPutOpts.length;
+  const r = await req("/api/stats", {}, "docker.51ac.cc", { MIRROR_STATS: kv });
+  assert.equal(r.headers.get("x-mirror-cache"), "HIT");
+  assert.equal(kvPutOpts.length, before, "缓存命中不应产生新的 KV 写");
+});
+
+console.log("\n【GitHub raw / Release】");
+await test("raw 子域：纯域名替换，请求 raw.githubusercontent.com", async () => {
+  const r = await req("/torvalds/linux/master/README", {}, "raw.51ac.cc");
+  assert.equal(r.status, 200);
+  assert.equal(await r.text(), "RAW-FILE\n");
+  assert.equal(calls[0].host, "raw.githubusercontent.com");
+});
+
+await test("raw 子域：小文件二次请求命中边缘缓存", async () => {
+  await req("/torvalds/linux/master/README", {}, "raw.51ac.cc");
+  const before = calls.length;
+  const r = await req("/torvalds/linux/master/README", {}, "raw.51ac.cc");
+  assert.equal(r.headers.get("x-mirror-cache"), "HIT");
+  assert.equal(calls.length, before, "HIT 不应回源");
+});
+
+await test("gh 子域的 /raw/ 别名等价", async () => {
+  const r = await req("/raw/torvalds/linux/master/README", {}, "gh.51ac.cc");
+  assert.equal(r.status, 200);
+  assert.equal(calls[0].host, "raw.githubusercontent.com");
+});
+
+await test("Release 资产保持 302 直连（不占 Worker 带宽）", async () => {
+  const r = await req("/cli/cli/releases/download/v2.40.1/x.tar.gz", {}, "gh.51ac.cc");
+  assert.equal(r.status, 302);
+  assert.match(r.headers.get("Location"), /release-assets\.githubusercontent\.com/);
 });
 
 console.log("\n【路由 / 其它】");

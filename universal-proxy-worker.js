@@ -228,6 +228,22 @@ const REGISTRY_CONFIGS = {
     },
   },
 
+  // ── GitHub Raw 文件（纯域名替换，最省事）────────────
+  // 子域名：raw.51ac.cc
+  //   https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>
+  // → https://raw.51ac.cc/<owner>/<repo>/<branch>/<path>
+  // raw.githubusercontent.com 在国内基本直连不可（实测 0.17s 就失败），
+  // 所以这里除了代理还给小文件加了边缘缓存（安装脚本/配置类文件常被反复拉）。
+  raw: {
+    pathPrefix: "/raw",
+    subdomainKeywords: ["raw"],
+    type: "github",
+    rawOnly: true,
+    upstream: {
+      raw: "https://raw.githubusercontent.com",
+    },
+  },
+
 };
 
 // ═══════════════════════════════════════════════════════
@@ -255,6 +271,11 @@ const CONFIG = {
   // ── 统计落盘 ────────────────────────────────────────
   // 免费 KV 写额度 1000 次/天，内存聚合后批量写，避免被高频事件打满
   statsFlushIntervalMs: 15000,
+
+  // ── GitHub raw 文件缓存 ─────────────────────────────
+  rawFreshSec: 300,                    // 5 分钟内直接用缓存（GitHub 自家 CDN 也是 300s）
+  rawStoreSec: 60 * 60 * 24,           // 缓存存 1 天，上游挂了可兜底
+  rawCacheMaxBytes: 2 * 1024 * 1024,   // 只缓存 2MB 以下的小文件（脚本/配置）
 };
 
 // ═══════════════════════════════════════════════════════
@@ -262,18 +283,27 @@ const CONFIG = {
 // ═══════════════════════════════════════════════════════
 
 // ═══════════════════════════════════════════════════════
-// 统计写入：内存聚合 + 定期批量落 KV，不阻塞响应
+// 统计：内存聚合 + 按天分桶落 KV
 //
-// 为什么不直接一个事件写一次 KV：免费额度只有 1000 写/天，
-// 旧实现每次 manifest 事件要读写 2 个 key（daily + image），
-// 500 次拉取就把写额度打满，后面的统计会静默丢失。
-// 现在改成内存累加 delta，每 15s（或累积 200 事件）才合并写一次。
+// 为什么按天分桶：
+//   旧实现里 `stats:image:{image}` / `stats:pkg:...` 是“永不过期”的全量累计
+//   （每次写还会把 90 天 TTL 刷新回去），所以 Top 榜永远是历史总和、永不清零。
+//   现在每天一个 map：stats:v2:img:{date} / stats:v2:pkg:{date}，
+//   TTL 固定 8 天，过期自动删，容量有界。想看今日/近7天都在读侧算。
+//
+// 为什么先内存聚合：
+//   免费额度只有 1000 写/天。旧实现每次 manifest 事件写 2 个 key，
+//   500 次拉取就打满。现在每 15s（或累积 200 事件）才合并写一次，
+//   而且每天每类只写 1 个 key，写入量跟拉取次数解耦。
 // ═══════════════════════════════════════════════════════
+
+const STATS_RETENTION_DAYS = 7;                              // 展示 7 天
+const STATS_TTL = 60 * 60 * 24 * (STATS_RETENTION_DAYS + 1); // 存 8 天，保证近 7 天完整
 
 const statsBuffer = {
   daily: new Map(),  // date → 计数增量
-  images: new Map(), // image → 计数增量
-  pkgs: new Map(),   // `${platform}|${package}` → 计数增量
+  images: new Map(), // `${date}|${image}` → { t, f, r, last }
+  pkgs: new Map(),   // `${date}|${platform}|${package}` → { t, f, last }
   events: 0,
   lastFlush: 0,
   flushing: false,
@@ -281,13 +311,17 @@ const statsBuffer = {
 
 const STATS_FLUSH_EVENTS = 200;
 
+function dateStr(offsetDays = 0) {
+  return new Date(Date.now() - offsetDays * 86400000).toISOString().slice(0, 10);
+}
+
 function bufferStats(event) {
-  const today = new Date().toISOString().slice(0, 10);
+  const date = dateStr();
   const isFailed = event.failed && event.status !== 401;
-  // 上游限流命中次数（一个请求可能碰到多个上游 429；故障转移后的 200 也算）
+  // 上游限流命中次数（一个请求可能碰到多个上游 429；故障转移后仍返回 200 也算）
   const rateLimited = Number(event.rateLimited) || (event.status === 429 ? 1 : 0);
 
-  const daily = statsBuffer.daily.get(today) || {
+  const daily = statsBuffer.daily.get(date) || {
     total: 0, pulls: 0, byPlatform: {}, byEvent: {}, errors: 0, rateLimited: 0,
   };
   daily.total += 1;
@@ -296,23 +330,24 @@ function bufferStats(event) {
   if (isFailed) daily.errors += 1;
   if (rateLimited) daily.rateLimited = (daily.rateLimited || 0) + rateLimited;
   if (event.event === "manifest") daily.pulls += 1;
-  statsBuffer.daily.set(today, daily);
+  statsBuffer.daily.set(date, daily);
 
   if (event.event === "manifest" && event.image) {
-    const img = statsBuffer.images.get(event.image) || { total: 0, failed: 0, rateLimited: 0 };
-    img.total += 1;
-    img.lastPull = event.ts;
-    if (isFailed) { img.failed += 1; img.lastFailed = event.ts; }
-    if (rateLimited) img.rateLimited = (img.rateLimited || 0) + rateLimited;
-    statsBuffer.images.set(event.image, img);
+    const key = `${date}|${event.image}`;
+    const img = statsBuffer.images.get(key) || { t: 0, f: 0, r: 0, last: "" };
+    img.t += 1;
+    img.last = event.ts;
+    if (isFailed) img.f += 1;
+    if (rateLimited) img.r += rateLimited;
+    statsBuffer.images.set(key, img);
   }
 
   if ((event.event === "npm-pkg" || event.event === "pypi-pkg") && event.package) {
-    const key = `${event.platform}|${event.package}`;
-    const pkg = statsBuffer.pkgs.get(key) || { platform: event.platform, package: event.package, total: 0, failed: 0, lastAccess: "" };
-    pkg.total += 1;
-    pkg.lastAccess = event.ts;
-    if (isFailed) pkg.failed += 1;
+    const key = `${date}|${event.platform}|${event.package}`;
+    const pkg = statsBuffer.pkgs.get(key) || { t: 0, f: 0, last: "" };
+    pkg.t += 1;
+    pkg.last = event.ts;
+    if (isFailed) pkg.f += 1;
     statsBuffer.pkgs.set(key, pkg);
   }
 
@@ -346,27 +381,48 @@ async function flushStats(kv) {
       cur.rateLimited = (cur.rateLimited || 0) + delta.rateLimited;
       for (const [k, v] of Object.entries(delta.byPlatform)) cur.byPlatform[k] = (cur.byPlatform[k] || 0) + v;
       for (const [k, v] of Object.entries(delta.byEvent)) cur.byEvent[k] = (cur.byEvent[k] || 0) + v;
-      await kv.put(key, JSON.stringify(cur), { expirationTtl: 60 * 60 * 24 * 30 });
+      await kv.put(key, JSON.stringify(cur), { expirationTtl: STATS_TTL });
     }
 
-    for (const [image, delta] of images) {
-      const key = `stats:image:${image}`;
-      const cur = JSON.parse((await kv.get(key)) || "null") || { total: 0, failed: 0, rateLimited: 0 };
-      cur.total += delta.total;
-      cur.failed = (cur.failed || 0) + delta.failed;
-      cur.rateLimited = (cur.rateLimited || 0) + delta.rateLimited;
-      cur.lastPull = delta.lastPull || cur.lastPull;
-      if (delta.lastFailed) cur.lastFailed = delta.lastFailed;
-      await kv.put(key, JSON.stringify(cur), { expirationTtl: 60 * 60 * 24 * 90 });
+    // 镜像/pypi 等包：按 (date) 聚成一个 map，一天一次读改写
+    const imgByDate = new Map();
+    for (const [key, delta] of images) {
+      const sep = key.indexOf("|");
+      const date = key.slice(0, sep);
+      const image = key.slice(sep + 1);
+      if (!imgByDate.has(date)) imgByDate.set(date, {});
+      imgByDate.get(date)[image] = delta;
+    }
+    for (const [date, deltaMap] of imgByDate) {
+      const kvKey = `stats:v2:img:${date}`;
+      const cur = JSON.parse((await kv.get(kvKey)) || "null") || {};
+      for (const [image, d] of Object.entries(deltaMap)) {
+        const e = cur[image] || { t: 0, f: 0, r: 0 };
+        e.t += d.t; e.f += d.f; e.r += d.r;
+        if (d.last) e.last = d.last;
+        cur[image] = e;
+      }
+      await kv.put(kvKey, JSON.stringify(cur), { expirationTtl: STATS_TTL });
     }
 
+    const pkgByDate = new Map();
     for (const [key, delta] of pkgs) {
-      const kvKey = `stats:pkg:${key}`;
-      const cur = JSON.parse((await kv.get(kvKey)) || "null") || { total: 0, failed: 0 };
-      cur.total += delta.total;
-      cur.failed = (cur.failed || 0) + delta.failed;
-      cur.lastAccess = delta.lastAccess || cur.lastAccess;
-      await kv.put(kvKey, JSON.stringify(cur), { expirationTtl: 60 * 60 * 24 * 90 });
+      const sep = key.indexOf("|");
+      const date = key.slice(0, sep);
+      const name = key.slice(sep + 1); // platform|package
+      if (!pkgByDate.has(date)) pkgByDate.set(date, {});
+      pkgByDate.get(date)[name] = delta;
+    }
+    for (const [date, deltaMap] of pkgByDate) {
+      const kvKey = `stats:v2:pkg:${date}`;
+      const cur = JSON.parse((await kv.get(kvKey)) || "null") || {};
+      for (const [name, d] of Object.entries(deltaMap)) {
+        const e = cur[name] || { t: 0, f: 0 };
+        e.t += d.t; e.f += d.f;
+        if (d.last) e.last = d.last;
+        cur[name] = e;
+      }
+      await kv.put(kvKey, JSON.stringify(cur), { expirationTtl: STATS_TTL });
     }
   } catch (e) {
     console.error("stats flush error:", e.message);
@@ -403,7 +459,7 @@ export default {
 
     // /api/stats → JSON 统计接口（供首页 fetch）
     if (url.pathname === "/api/stats") {
-      return handleStatsApi(env.MIRROR_STATS);
+      return handleStatsApi(env.MIRROR_STATS, ctx);
     }
 
     // /api/diag → 实时探测各 Docker 上游（排查 429 / 限流用）
@@ -446,7 +502,7 @@ export default {
           resp = await handlePypi(request, url, strippedPath, config, selfHost, env, ctx);
           break;
         case "github":
-          resp = await handleGithub(request, url, strippedPath, config, selfHost);
+          resp = await handleGithub(request, url, strippedPath, config, selfHost, env, ctx);
           break;
         default:
           return new Response("Unsupported proxy type", { status: 500 });
@@ -471,69 +527,102 @@ export default {
 };
 
 // ═══════════════════════════════════════════════════════
-// 统计 API：读取 KV 汇总后返回 JSON
+// 统计 API：今日 / 近 7 天两个视图（按天分桶读出来再合并）
 // ═══════════════════════════════════════════════════════
-
-async function handleStatsApi(kv) {
+async function handleStatsApi(kv, ctx) {
   if (!kv) return new Response(JSON.stringify({ error: "KV not configured" }), {
     status: 503, headers: { "Content-Type": "application/json" }
   });
+
+  // 首页 30s 轮询一次，每次要读 7 天 x 3 类 = 21 次 KV。
+  // 用 Cache API 缓存 20s，否则一个人开着页面就能把 10 万次/天读额度吃掉。
+  const cacheKey = new Request("https://stats.cache.internal/v2");
+  const { hit } = await cacheLookup(cacheKey, 20);
+  if (hit) return cacheHitResponse(hit, "HIT", 20);
 
   try {
     // 先把内存里未落盘的增量写下去，否则首页会少显示最近 15s 的数据
     await flushStats(kv);
 
-    // 读最近 7 天数据
     const days = [];
-    for (let i = 0; i < 7; i++) {
-      const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
-      const raw = await kv.get(`stats:daily:${d}`);
-      if (raw) days.push({ date: d, ...JSON.parse(raw) });
-      else days.push({ date: d, total: 0, byPlatform: {}, byEvent: {}, errors: 0, rateLimited: 0 });
+    const imgDays = [];
+    const pkgDays = [];
+    for (let i = 0; i < STATS_RETENTION_DAYS; i++) {
+      const d = dateStr(i);
+      const [rawDaily, rawImg, rawPkg] = await Promise.all([
+        kv.get(`stats:daily:${d}`),
+        kv.get(`stats:v2:img:${d}`),
+        kv.get(`stats:v2:pkg:${d}`),
+      ]);
+      days.push(rawDaily ? { date: d, ...JSON.parse(rawDaily) } : {
+        date: d, total: 0, pulls: 0, byPlatform: {}, byEvent: {}, errors: 0, rateLimited: 0,
+      });
+      imgDays.push(rawImg ? JSON.parse(rawImg) : {});
+      pkgDays.push(rawPkg ? JSON.parse(rawPkg) : {});
     }
 
-    // 读 Top 10 镜像
-    const imgList = await kv.list({ prefix: "stats:image:" });
-    const images = await Promise.all(
-      imgList.keys.slice(0, 50).map(async (k) => {
-        const raw = await kv.get(k.name);
-        const data = raw ? JSON.parse(raw) : {};
-        return { image: k.name.replace("stats:image:", ""), ...data };
-      })
-    );
-    images.sort((a, b) => (b.total || 0) - (a.total || 0));
-
-    // 读 Top 10 npm/pypi 包（key 形如 stats:pkg:npm|express）
-    const pkgList = await kv.list({ prefix: "stats:pkg:" });
-    const packages = await Promise.all(
-      pkgList.keys.slice(0, 50).map(async (k) => {
-        const raw = await kv.get(k.name);
-        const data = raw ? JSON.parse(raw) : {};
-        const rest = k.name.replace("stats:pkg:", "");
-        // 新格式 platform|package；兼容早期 platform:package 的老 key
-        let platform, packageName;
-        if (rest.includes("|")) {
-          const sep = rest.indexOf("|");
-          platform = rest.slice(0, sep);
-          packageName = rest.slice(sep + 1);
-        } else {
-          const sep = rest.indexOf(":");
-          platform = sep === -1 ? rest : rest.slice(0, sep);
-          packageName = sep === -1 ? "" : rest.slice(sep + 1);
+    // 把多天的 map 合并成 [{ image, total, failed, rateLimited, lastPull }]
+    const mergeImages = (maps) => {
+      const out = new Map();
+      for (const map of maps) {
+        for (const [image, v] of Object.entries(map)) {
+          const e = out.get(image) || { image, total: 0, failed: 0, rateLimited: 0, lastPull: "" };
+          e.total += v.t || 0;
+          e.failed += v.f || 0;
+          e.rateLimited += v.r || 0;
+          if (v.last && v.last > e.lastPull) e.lastPull = v.last;
+          out.set(image, e);
         }
-        return { platform, package: packageName, ...data };
-      })
-    );
-    packages.sort((a, b) => (b.total || 0) - (a.total || 0));
+      }
+      return [...out.values()];
+    };
+    const mergePkgs = (maps) => {
+      const out = new Map();
+      for (const map of maps) {
+        for (const [name, v] of Object.entries(map)) {
+          const sep = name.indexOf("|");
+          const platform = sep === -1 ? name : name.slice(0, sep);
+          const pkgName = sep === -1 ? "" : name.slice(sep + 1);
+          const key = `${platform}|${pkgName}`;
+          const e = out.get(key) || { platform, package: pkgName, total: 0, failed: 0, lastAccess: "" };
+          e.total += v.t || 0;
+          e.failed += v.f || 0;
+          if (v.last && v.last > e.lastAccess) e.lastAccess = v.last;
+          out.set(key, e);
+        }
+      }
+      return [...out.values()];
+    };
 
-    // totalImagePulls 直接从 images 维度累加，比 daily.pulls 更准确
-    // （daily.pulls 是后加的字段，旧数据里缺失会导致数字偏低）
-    const totalImagePulls = images.reduce((s, i) => s + (i.total || 0), 0);
-    const totalRateLimited = days.reduce((s, d) => s + (d.rateLimited || 0), 0);
+    const byTotal = (a, b) => (b.total || 0) - (a.total || 0);
+    const byRecent = (a, b) => String(b.lastPull || "").localeCompare(String(a.lastPull || ""));
 
-    return new Response(JSON.stringify({ days, images: images.slice(0, 10), packages: packages.slice(0, 10), totalImagePulls, totalRateLimited }), {
-      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }
-    });
+    const imagesToday = mergeImages(imgDays.slice(0, 1)).sort(byTotal);
+    const images7d = mergeImages(imgDays).sort(byTotal);
+    const recent = mergeImages(imgDays).sort(byRecent);
+    const packagesToday = mergePkgs(pkgDays.slice(0, 1)).sort(byTotal);
+    const packages7d = mergePkgs(pkgDays).sort(byTotal);
+    const sum = (k) => days.reduce((s, d) => s + (d[k] || 0), 0);
+
+    const payload = {
+      retentionDays: STATS_RETENTION_DAYS,
+      today: { ...days[0], images: imagesToday.slice(0, 20), packages: packagesToday.slice(0, 10) },
+      days,
+      images7d: images7d.slice(0, 20),
+      packages7d: packages7d.slice(0, 10),
+      recent: recent.slice(0, 12),
+      total7: {
+        requests: sum("total"),
+        pulls: sum("pulls"),
+        errors: sum("errors"),
+        rateLimited: sum("rateLimited"),
+      },
+    };
+
+    const body = JSON.stringify(payload);
+    const headers = { "Content-Type": "application/json", "Cache-Control": "public, max-age=20" };
+    storeInCache(ctx, cacheKey, body, headers, 20, "stats");
+    return new Response(body, { headers });
   } catch (e) {
     return new Response(JSON.stringify({ error: e.message }), {
       status: 500, headers: { "Content-Type": "application/json" }
@@ -550,28 +639,40 @@ async function handleDebugApi(kv) {
     status: 503, headers: { "Content-Type": "application/json" }
   });
   try {
-    const today = new Date().toISOString().slice(0, 10);
-    const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    const today = dateStr(0);
+    const yesterday = dateStr(1);
 
-    // 读今日和昨日 daily 原始值
-    const todayRaw  = await kv.get(`stats:daily:${today}`);
-    const yestRaw   = await kv.get(`stats:daily:${yesterday}`);
+    const [todayRaw, yestRaw, imgToday, imgYest, pkgToday, pkgYest] = await Promise.all([
+      kv.get(`stats:daily:${today}`),
+      kv.get(`stats:daily:${yesterday}`),
+      kv.get(`stats:v2:img:${today}`),
+      kv.get(`stats:v2:img:${yesterday}`),
+      kv.get(`stats:v2:pkg:${today}`),
+      kv.get(`stats:v2:pkg:${yesterday}`),
+    ]);
 
-    // 列出所有镜像 key
-    const imgList = await kv.list({ prefix: "stats:image:" });
-    const images = {};
-    for (const k of imgList.keys) {
-      const raw = await kv.get(k.name);
-      images[k.name] = raw ? JSON.parse(raw) : null;
-    }
+    // 旧版永久累计 key（只报剩余数量，方便确认清理是否完成）
+    const [legacyImg, legacyPkg] = await Promise.all([
+      kv.list({ prefix: "stats:image:" }),
+      kv.list({ prefix: "stats:pkg:" }),
+    ]);
 
     const result = {
       serverTime: new Date().toISOString(),
+      retentionDays: STATS_RETENTION_DAYS,
       daily: {
-        [today]:    todayRaw  ? JSON.parse(todayRaw)  : null,
-        [yesterday]: yestRaw  ? JSON.parse(yestRaw)   : null,
+        [today]: todayRaw ? JSON.parse(todayRaw) : null,
+        [yesterday]: yestRaw ? JSON.parse(yestRaw) : null,
       },
-      images,
+      imageBuckets: {
+        [today]: imgToday ? JSON.parse(imgToday) : null,
+        [yesterday]: imgYest ? JSON.parse(imgYest) : null,
+      },
+      pkgBuckets: {
+        [today]: pkgToday ? JSON.parse(pkgToday) : null,
+        [yesterday]: pkgYest ? JSON.parse(pkgYest) : null,
+      },
+      legacyKeysRemaining: { images: legacyImg.keys.length, pkgs: legacyPkg.keys.length },
       kvBindingOk: true,
     };
 
@@ -1290,17 +1391,15 @@ async function handlePypi(request, url, strippedPath, config, selfHost, env, ctx
 // ⑧ GitHub 文件代理
 // ═══════════════════════════════════════════════════════
 
-async function handleGithub(request, url, strippedPath, config, selfHost) {
+async function handleGithub(request, url, strippedPath, config, selfHost, env, ctx) {
   const { upstream } = config;
 
-  // 根据路径特征选择上游
-  let targetBase = upstream.main;
-  if (strippedPath.startsWith("/raw/")) {
-    // 重写为 raw.githubusercontent.com
-    const rawPath = strippedPath.replace(/^\/raw/, "");
-    targetBase = upstream.raw;
-    const targetUrl = targetBase + rawPath + url.search;
-    return await proxyGithubFile(request, targetUrl, new URL(targetBase).host);
+  // raw 文件：rawOnly 时整个 host 都是 raw（纯域名替换），否则以 /raw/ 开头
+  const isRaw = config.rawOnly || strippedPath.startsWith("/raw/");
+  if (isRaw) {
+    const rawPath = config.rawOnly ? strippedPath : strippedPath.replace(/^\/raw/, "");
+    const targetUrl = upstream.raw + rawPath + url.search;
+    return await proxyGithubFile(request, targetUrl, new URL(upstream.raw).host, { raw: true, ctx });
   }
 
   if (
@@ -1309,21 +1408,32 @@ async function handleGithub(request, url, strippedPath, config, selfHost) {
     strippedPath.includes("/zipball/") ||
     strippedPath.includes("/tarball/")
   ) {
-    // Release / archive 文件由 codeload / objects 提供，跟随 302 透传
+    // Release 资产 / 源码包：实测国内直连很快（release-assets 2.2MB/s、codeload 5MB/s），
+    // 所以直接把 302 透传给客户端，大文件不过 Worker
     const targetUrl = upstream.main + strippedPath + url.search;
-    return await proxyGithubFile(request, targetUrl, "github.com");
+    return await proxyGithubFile(request, targetUrl, "github.com", { ctx });
   }
 
   // 其他路径直接代理 github.com
   const targetUrl = upstream.main + strippedPath + url.search;
-  return await proxyGithubFile(request, targetUrl, "github.com");
+  return await proxyGithubFile(request, targetUrl, "github.com", { ctx });
 }
 
-async function proxyGithubFile(request, targetUrl, upstreamHost) {
+async function proxyGithubFile(request, targetUrl, upstreamHost, opts = {}) {
+  // raw 文件：小文件加边缘缓存（安装脚本、配置、脚本类常被反复拉）
+  const canCache = opts.raw && request.method === "GET" && !request.headers.get("Authorization");
+  let cacheKey = null;
+  let staleCopy = null;
+  if (canCache) {
+    cacheKey = metadataCacheKey("gh-raw", new URL(targetUrl), request.headers.get("Accept"));
+    const { hit, stale } = await cacheLookup(cacheKey, CONFIG.rawFreshSec);
+    if (hit) return cacheHitResponse(hit, "HIT", CONFIG.rawFreshSec);
+    staleCopy = stale;
+  }
+
   // 用 GET + redirect:manual 一次请求同时处理两种情况：
   //   - 302/301 → 直接把 Location 作为 302 返回给客户端（大文件不过 Worker）
   //   - 200     → 直接流式透传（raw 文件等小文件）
-  // 避免之前 HEAD + GET 两次请求的浪费
   const resp = await fetch(targetUrl, {
     method: request.method === "HEAD" ? "HEAD" : "GET",
     headers: sanitizeRequestHeaders(request.headers, upstreamHost),
@@ -1340,9 +1450,27 @@ async function proxyGithubFile(request, targetUrl, upstreamHost) {
     }
   }
 
+  const headers = filterResponseHeaders(resp.headers);
+  headers.set("x-mirror-cache", "BYPASS");
+
+  // 上游挂了：能用旧缓存就用旧缓存
+  if (staleCopy && (resp.status === 429 || resp.status >= 500)) {
+    return cacheHitResponse(staleCopy, "STALE", CONFIG.rawFreshSec);
+  }
+
+  // 只缓存小文件（脚本/配置），大文件走流式不占缓存
+  const size = Number(resp.headers.get("Content-Length") || 0);
+  if (cacheKey && resp.status === 200 && size > 0 && size <= CONFIG.rawCacheMaxBytes) {
+    const buf = await resp.arrayBuffer();
+    headers.set("x-mirror-cache", "MISS");
+    const body = new Response(buf, { status: 200, headers });
+    storeInCache(opts.ctx, cacheKey, buf, headers, CONFIG.rawStoreSec, "github-raw");
+    return body;
+  }
+
   return new Response(resp.body, {
     status: resp.status,
-    headers: filterResponseHeaders(resp.headers),
+    headers,
   });
 }
 
@@ -1419,6 +1547,7 @@ async function renderHomePage(selfHost, kv) {
     npm:    `npm.${rootDomain}`,
     pypi:   `pypi.${rootDomain}`,
     github: `gh.${rootDomain}`,
+    raw:    `raw.${rootDomain}`,
   };
 
   const html = `<!DOCTYPE html>
@@ -1439,6 +1568,15 @@ h1{font-size:1.6rem;font-weight:700;color:var(--accent);margin-bottom:.2rem}
 .stats-panel{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.25rem 1.5rem;margin-bottom:1.5rem}
 .stats-panel h2{font-size:.95rem;font-weight:600;margin-bottom:1rem;color:var(--text);display:flex;align-items:center;gap:.5rem}
 .kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:.75rem;margin-bottom:1.25rem}
+.kpi-row.mini{margin-top:-.75rem}
+.kpi-row.mini .kpi{padding:.5rem .8rem}
+.kpi-row.mini .kpi-val{font-size:1.05rem}
+.seg{display:inline-flex;gap:2px;background:var(--card);border:1px solid var(--border);border-radius:6px;padding:2px;margin-left:auto}
+.seg button{background:transparent;border:0;color:var(--muted);font-size:.72rem;padding:2px 9px;border-radius:4px;cursor:pointer;font-family:inherit}
+.seg button.on{background:var(--accent);color:#fff}
+.recent-item{display:flex;align-items:center;gap:.5rem;font-size:.8rem;margin-bottom:.42rem}
+.recent-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.recent-time{color:var(--muted);font-size:.72rem;white-space:nowrap}
 .kpi{background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:.85rem 1rem}
 .kpi-val{font-size:1.6rem;font-weight:700;color:var(--accent);line-height:1}
 .kpi-label{font-size:.75rem;color:var(--muted);margin-top:.3rem}
@@ -1505,10 +1643,21 @@ docker pull ${D.gar}/&lt;project&gt;/&lt;repo&gt;/&lt;image&gt;:&lt;tag&gt;
 docker pull ${D.quay}/&lt;namespace&gt;/&lt;image&gt;:&lt;tag&gt;</pre>
   </div>
   <div class="section">
-    <h2>📦 npm / PyPI / GitHub <span class="badge">其他</span></h2>
+    <h2>📦 npm / PyPI <span class="badge">包管理器</span></h2>
     <pre>npm config set registry https://${D.npm}
-pip config set global.index-url https://${D.pypi}/simple
-# GitHub 文件：把 github.com 替换为 ${D.github}</pre>
+pip config set global.index-url https://${D.pypi}/simple</pre>
+  </div>
+  <div class="section">
+    <h2>🐙 GitHub 文件下载 <span class="badge">Raw / Release</span></h2>
+    <pre># raw 文件：直接换域名（raw.githubusercontent.com 国内直连不可用）
+https://raw.githubusercontent.com/owner/repo/main/install.sh
+        ↓
+https://${D.raw}/owner/repo/main/install.sh
+
+# Release 附件 / 源码包：换掉 github.com 即可
+https://${D.github}/owner/repo/releases/download/v1.0.0/file.tar.gz
+https://${D.github}/owner/repo/archive/refs/heads/main.zip</pre>
+    <p class="note">等价写法：<code>${D.github}/raw/owner/repo/main/file</code>。raw 小文件有边缘缓存，重复拉很快。</p>
   </div>
   <div class="section">
     <h2>🗺️ 子域名路由</h2>
@@ -1521,7 +1670,8 @@ pip config set global.index-url https://${D.pypi}/simple
       <tr><td><code>${D.quay}</code></td><td>quay.io</td></tr>
       <tr><td><code>${D.npm}</code></td><td>registry.npmjs.org</td></tr>
       <tr><td><code>${D.pypi}</code></td><td>pypi.org</td></tr>
-      <tr><td><code>${D.github}</code></td><td>github.com</td></tr>
+      <tr><td><code>${D.github}</code></td><td>github.com（Release / Archive）</td></tr>
+      <tr><td><code>${D.raw}</code></td><td>raw.githubusercontent.com</td></tr>
     </table>
   </div>
 </div>
@@ -1542,36 +1692,51 @@ async function loadStats() {
   }
 }
 
+function ago(iso) {
+  if (!iso) return '';
+  const sec = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (sec < 60) return Math.round(sec) + ' 秒前';
+  if (sec < 3600) return Math.round(sec / 60) + ' 分钟前';
+  if (sec < 86400) return (sec / 3600).toFixed(1) + ' 小时前';
+  return Math.round(sec / 86400) + ' 天前';
+}
+
+let lastStats = null;
+let imgView = 'today';
+function setImgView(v) { imgView = v; if (lastStats) renderStats(lastStats); }
+
 function renderStats(data) {
-  const today = data.days[0] || {};
-  const total7 = data.days.reduce((s, d) => s + (d.total || 0), 0);
-  // 优先用 images 维度累加的 totalImagePulls（最准确，不受 daily 历史字段缺失影响）
-  const totalPulls = data.totalImagePulls ?? data.days.reduce((s, d) => s + (d.pulls || d.byEvent?.manifest || 0), 0);
-  const totalErrors = data.days.reduce((s, d) => s + (d.errors || 0), 0);
-  // 429 单独统计：它几乎都是上游 Docker Hub 按共享出口 IP 限流，不是本站故障
-  const totalRateLimited = data.totalRateLimited ?? data.days.reduce((s, d) => s + (d.rateLimited || 0), 0);
+  lastStats = data;
+  const t = data.today || {};
+  const total7 = data.total7 || {};
+  const days = data.days || [];
 
   // 平台汇总（7天）
   const platformTotals = {};
-  data.days.forEach(d => { Object.entries(d.byPlatform || {}).forEach(([k,v]) => { platformTotals[k] = (platformTotals[k]||0)+v; }); });
+  days.forEach(d => { Object.entries(d.byPlatform || {}).forEach(([k,v]) => { platformTotals[k] = (platformTotals[k]||0)+v; }); });
   const maxPlatform = Math.max(...Object.values(platformTotals), 1);
 
   // 每日柱状图
-  const maxDay = Math.max(...data.days.map(d => d.total || 0), 1);
-  const dayBars = [...data.days].reverse().map(d => {
+  const maxDay = Math.max(...days.map(d => d.total || 0), 1);
+  const dayBars = [...days].reverse().map(d => {
     const h = Math.round(((d.total||0) / maxDay) * 56) + 4;
-    const label = d.date.slice(5);
     return \`<div class="day-bar" style="height:\${h}px"><span class="tip">\${d.date} · \${d.total||0} 次</span></div>\`;
   }).join('');
-  const dayLabels = [...data.days].reverse().map(d => \`<span class="day-label">\${d.date.slice(5)}</span>\`).join('');
+  const dayLabels = [...days].reverse().map(d => \`<span class="day-label">\${d.date.slice(5)}</span>\`).join('');
 
-  // 镜像 Top 排行
-  const maxImg = Math.max(...(data.images||[]).map(i => i.total||0), 1);
-  const imgRows = (data.images||[]).slice(0,8).map(i => {
+  // 镜像 Top（今日 / 近7天可切换）
+  const imgSource = imgView === '7d' ? (data.images7d || []) : (t.images || []);
+  const maxImg = Math.max(...imgSource.map(i => i.total||0), 1);
+  const imgRows = imgSource.slice(0, 8).map(i => {
     const pct = Math.round(((i.total||0)/maxImg)*100);
     const failBadge = i.failed ? \`<span style="color:var(--danger);font-size:.72rem;margin-left:4px" title="失败 \${i.failed} 次">✕\${i.failed}</span>\` : '';
     return \`<div class="bar-row"><span class="bar-label" title="\${i.image}">\${i.image.replace('library/','')}\${failBadge}</span><div class="bar-track"><div class="bar-fill" style="width:\${pct}%;background:var(--accent)"></div></div><span class="bar-num">\${i.total}</span></div>\`;
   }).join('') || '<p style="font-size:.8rem;color:var(--muted)">暂无数据</p>';
+
+  // 最近拉取（按最后拉取时间倒序）
+  const recentRows = (data.recent || []).slice(0, 8).map(i =>
+    \`<div class="recent-item"><span class="recent-name" title="\${i.image}">\${i.image.replace('library/','')}</span><span class="recent-time">\${ago(i.lastPull)}</span></div>\`
+  ).join('') || '<p style="font-size:.8rem;color:var(--muted)">暂无数据</p>';
 
   // 平台分布
   const platformRows = Object.entries(platformTotals).sort((a,b)=>b[1]-a[1]).map(([k,v]) => {
@@ -1580,13 +1745,20 @@ function renderStats(data) {
     return \`<div class="bar-row"><span class="bar-label">\${PLATFORM_LABEL[k]||k}</span><div class="bar-track"><div class="bar-fill" style="width:\${pct}%;background:\${color}"></div></div><span class="bar-num">\${v}</span></div>\`;
   }).join('') || '<p style="font-size:.8rem;color:var(--muted)">暂无数据</p>';
 
+  const warn = v => v > 0 ? 'var(--warn)' : 'var(--accent2)';
+
   document.getElementById('stats-content').innerHTML = \`
     <div class="kpi-row">
-      <div class="kpi"><div class="kpi-val">\${total7}</div><div class="kpi-label">7天总请求</div></div>
-      <div class="kpi"><div class="kpi-val">\${today.total||0}</div><div class="kpi-label">今日请求</div></div>
-      <div class="kpi"><div class="kpi-val">\${totalPulls}</div><div class="kpi-label">7天镜像拉取</div></div>
-      <div class="kpi"><div class="kpi-val" style="color:\${totalErrors>0?'var(--danger)':'var(--accent2)'}">\${totalErrors}</div><div class="kpi-label">7天错误数</div></div>
-      <div class="kpi"><div class="kpi-val" style="color:\${totalRateLimited>0?'var(--warn)':'var(--accent2)'}" title="各上游返回 429 的累计次数（命中限流会自动切到其他上游，所以拉取通常仍会成功）">\${totalRateLimited}</div><div class="kpi-label">7天上游限流</div></div>
+      <div class="kpi"><div class="kpi-val">\${t.pulls||0}</div><div class="kpi-label">今日镜像拉取</div></div>
+      <div class="kpi"><div class="kpi-val">\${t.total||0}</div><div class="kpi-label">今日请求</div></div>
+      <div class="kpi"><div class="kpi-val">\${total7.pulls||0}</div><div class="kpi-label">近7天镜像拉取</div></div>
+      <div class="kpi"><div class="kpi-val">\${total7.requests||0}</div><div class="kpi-label">近7天请求</div></div>
+    </div>
+    <div class="kpi-row mini">
+      <div class="kpi"><div class="kpi-val" style="color:\${(t.errors||0)>0?'var(--danger)':'var(--accent2)'}">\${t.errors||0}</div><div class="kpi-label">今日错误</div></div>
+      <div class="kpi"><div class="kpi-val" style="color:\${warn(t.rateLimited||0)}" title="上游 429 次数（会自动切上游，拉取通常仍成功）">\${t.rateLimited||0}</div><div class="kpi-label">今日上游限流</div></div>
+      <div class="kpi"><div class="kpi-val" style="color:\${(total7.errors||0)>0?'var(--danger)':'var(--accent2)'}">\${total7.errors||0}</div><div class="kpi-label">7天错误</div></div>
+      <div class="kpi"><div class="kpi-val" style="color:\${warn(total7.rateLimited||0)}">\${total7.rateLimited||0}</div><div class="kpi-label">7天上游限流</div></div>
     </div>
     <div class="chart-row">
       <div class="chart-box">
@@ -1601,10 +1773,20 @@ function renderStats(data) {
     </div>
     <div class="chart-row">
       <div class="chart-box">
-        <div class="chart-title">镜像拉取 Top 8</div>
+        <div class="chart-title">镜像拉取 Top 8
+          <span class="seg">
+            <button class="\${imgView==='today'?'on':''}" onclick="setImgView('today')">今日</button>
+            <button class="\${imgView==='7d'?'on':''}" onclick="setImgView('7d')">近7天</button>
+          </span>
+        </div>
         \${imgRows}
       </div>
+      <div class="chart-box">
+        <div class="chart-title">最近拉取</div>
+        \${recentRows}
+      </div>
     </div>
+    <p style="font-size:.72rem;color:var(--muted);margin-top:.2rem">统计按天分桶，仅保留近 \${data.retentionDays||7} 天，过期自动清除 · 每 30 秒刷新</p>
   \`;
 }
 
