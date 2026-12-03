@@ -480,6 +480,17 @@ await test("diag 返回各上游状态 + 限流头", async () => {
   assert.equal(j.upstreams.find((u) => u.upstream === "daocloud").ok, true);
 });
 
+await test("diag 结果缓存 300s：重复调用不再打上游（不重复烧账号额度）", async () => {
+  const r1 = await req("/api/diag");
+  assert.equal(r1.headers.get("x-mirror-cache"), null, "首次应是回源");
+  const before = calls.length;
+  assert.ok(before > 0, "首次应探测过上游");
+  const r2 = await req("/api/diag");
+  assert.equal(r2.headers.get("x-mirror-cache"), "HIT");
+  assert.equal(calls.length, before, "缓存命中不应再打上游");
+  assert.deepEqual((await r2.json()).upstreams.length, 4);
+});
+
 console.log("\n【npm / PyPI】");
 await test("npm 元数据改写 tarball 域名，且丢掉失效的 Content-Length/ETag", async () => {
   const r = await req("/x", {}, "npm.51ac.cc");
@@ -537,12 +548,25 @@ await test("今日 / 近7天 / 最近拉取 三个视图数据正确", async () 
   assert.ok(!j.images7d.some((i) => i.image === "library/old"), "超出保留期的数据不应出现");
 });
 
-await test("/api/stats 结果缓存 20s（避免首页轮询放大 KV 读）", async () => {
+await test("/api/stats 结果缓存 40s（避免首页轮询放大 KV 读）", async () => {
   await req("/api/stats", {}, "docker.51ac.cc", { MIRROR_STATS: kv });
   const before = kvPutOpts.length;
   const r = await req("/api/stats", {}, "docker.51ac.cc", { MIRROR_STATS: kv });
   assert.equal(r.headers.get("x-mirror-cache"), "HIT");
   assert.equal(kvPutOpts.length, before, "缓存命中不应产生新的 KV 写");
+});
+
+await test("历史天的 KV 读走 cacheTtl 边缘缓存（今天直读保实时）", async () => {
+  const gets = [];
+  const spy = { ...kv, async get(k, opts) { gets.push({ k, opts }); return kv.get(k); } };
+  await req("/api/stats", {}, "docker.51ac.cc", { MIRROR_STATS: spy });
+  const today = new Date().toISOString().slice(0, 10);
+  const todayGets = gets.filter((g) => g.k.endsWith(`:${today}`));
+  const histGets = gets.filter((g) => !g.k.endsWith(`:${today}`));
+  assert.equal(todayGets.length, 3, "今天应有 3 个直读");
+  assert.ok(todayGets.every((g) => g.opts === undefined), "今天不能走边缘缓存（要看到刚 flush 的增量）");
+  assert.equal(histGets.length, 18, "历史 6 天 x 3 类 = 18 个读");
+  assert.ok(histGets.every((g) => g.opts && g.opts.cacheTtl === 60), "历史天应带 cacheTtl:60");
 });
 
 console.log("\n【GitHub raw / Release】");
@@ -598,6 +622,26 @@ await test("github 文件下载不计入拉取统计（避免扫描器污染）"
 });
 
 console.log("\n【路由 / 其它】");
+await test("favicon.ico → 404（不掉进 docker 路由报 400）", async () => {
+  const r = await req("/favicon.ico");
+  assert.equal(r.status, 404);
+  assert.equal(r.headers.get("cache-control"), "public, max-age=86400");
+});
+
+await test("回源后端统计：真实回源计入 byBackend，缓存命中不计", async () => {
+  const env = { MIRROR_STATS: kv };
+  // 第一次：MISS 回源 → dockerhub 计入
+  await req("/v2/library/redis/manifests/latest", { headers: { Accept: ACC } }, "docker.51ac.cc", env);
+  // 第二次：HIT 缓存 → 不应重复计入
+  await req("/v2/library/redis/manifests/latest", { headers: { Accept: ACC } }, "docker.51ac.cc", env);
+  const today = new Date().toISOString().slice(0, 10);
+  const daily = JSON.parse(kvStore.get(`stats:daily:${today}`) || "null");
+  assert.ok(daily, "今日 daily 应已落盘");
+  assert.equal(daily.byBackend && daily.byBackend.dockerhub, 1, "仅真实回源计入一次，实际: " + JSON.stringify(daily.byBackend));
+  const payload = await (await req("/api/stats", {}, "docker.51ac.cc", env)).json();
+  assert.equal(payload.today.byBackend.dockerhub, 1, "payload 应透出 byBackend");
+});
+
 await test("/v2/ 探活：401 且 realm 被改写回自己的 /token", async () => {
   const r = await req("/v2/");
   assert.equal(r.status, 401);

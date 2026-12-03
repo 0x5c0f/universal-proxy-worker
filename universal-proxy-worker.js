@@ -332,11 +332,16 @@ function bufferStats(event) {
   const rateLimited = Number(event.rateLimited) || (event.status === 429 ? 1 : 0);
 
   const daily = statsBuffer.daily.get(date) || {
-    total: 0, pulls: 0, byPlatform: {}, byEvent: {}, errors: 0, rateLimited: 0,
+    total: 0, pulls: 0, byPlatform: {}, byEvent: {}, byBackend: {}, errors: 0, rateLimited: 0,
   };
   daily.total += 1;
   daily.byPlatform[event.platform] = (daily.byPlatform[event.platform] || 0) + 1;
   if (event.event) daily.byEvent[event.event] = (daily.byEvent[event.event] || 0) + 1;
+  // 回源后端分布：仅真实回源的 manifest（HIT/STALE 不会带 backend 字段）
+  if (event.event === "manifest" && event.backend) {
+    daily.byBackend = daily.byBackend || {};
+    daily.byBackend[event.backend] = (daily.byBackend[event.backend] || 0) + 1;
+  }
   if (isFailed) daily.errors += 1;
   if (rateLimited) daily.rateLimited = (daily.rateLimited || 0) + rateLimited;
   if (event.event === "manifest") daily.pulls += 1;
@@ -383,7 +388,7 @@ async function flushStats(kv) {
     for (const [date, delta] of daily) {
       const key = `stats:daily:${date}`;
       const cur = JSON.parse((await kv.get(key)) || "null") || {
-        total: 0, pulls: 0, byPlatform: {}, byEvent: {}, errors: 0, rateLimited: 0,
+        total: 0, pulls: 0, byPlatform: {}, byEvent: {}, byBackend: {}, errors: 0, rateLimited: 0,
       };
       cur.total += delta.total;
       cur.pulls += delta.pulls;
@@ -391,6 +396,8 @@ async function flushStats(kv) {
       cur.rateLimited = (cur.rateLimited || 0) + delta.rateLimited;
       for (const [k, v] of Object.entries(delta.byPlatform)) cur.byPlatform[k] = (cur.byPlatform[k] || 0) + v;
       for (const [k, v] of Object.entries(delta.byEvent)) cur.byEvent[k] = (cur.byEvent[k] || 0) + v;
+      cur.byBackend = cur.byBackend || {};
+      for (const [k, v] of Object.entries(delta.byBackend || {})) cur.byBackend[k] = (cur.byBackend[k] || 0) + v;
       await kv.put(key, JSON.stringify(cur), { expirationTtl: STATS_TTL });
     }
 
@@ -466,7 +473,7 @@ export default {
 
     // 根路径 → 统计首页
     if (url.pathname === "/" && CONFIG.showHomePage) {
-      return renderHomePage(selfHost, env.MIRROR_STATS);
+      return renderHomePage(selfHost);
     }
 
     // /api/stats → JSON 统计接口（供首页 fetch）
@@ -476,7 +483,13 @@ export default {
 
     // /api/diag → 实时探测各 Docker 上游（排查 429 / 限流用）
     if (url.pathname === "/api/diag") {
-      return handleDiagApi(url, env);
+      return handleDiagApi(url, env, ctx);
+    }
+
+    // 浏览器会自动请求图标：本项目没有图标，直接 404（必须在路由匹配前，
+    // 否则会掉进 docker 路由返回 400，在浏览器控制台报错）
+    if (url.pathname === "/favicon.ico") {
+      return new Response(null, { status: 404, headers: { "Cache-Control": "public, max-age=86400" } });
     }
 
     // 不希望这个首页被搜索引擎收录（被爬 = 白耗 10 万次/天免费额度）
@@ -533,7 +546,12 @@ export default {
     const ms = Date.now() - t0;
     // 哪些上游返回了 429（故障转移后最终可能仍是 200，但限流事实要计入统计）
     const rateLimitedCount = (resp.headers.get("x-mirror-ratelimited") || "").split(",").filter(Boolean).length;
-    const log = buildLog(config, selfHost, strippedPath, request.method, resp.status, ms, rateLimitedCount);
+    // 回源后端：缓存命中（HIT/STALE）没打上游，不计入后端分布，否则会被缓存稀释成“全是 dockerhub”
+    const cacheState = resp.headers.get("x-mirror-cache");
+    const backend = (cacheState === "HIT" || cacheState === "STALE")
+      ? null
+      : (resp.headers.get("x-mirror-upstream") || null);
+    const log = buildLog(config, selfHost, strippedPath, request.method, resp.status, ms, rateLimitedCount, backend);
     if (log) {
       if (CONFIG.enableLogs) console.log(JSON.stringify(log));
       if (env.MIRROR_STATS) ctx.waitUntil(recordStats(env.MIRROR_STATS, log));
@@ -552,10 +570,15 @@ async function handleStatsApi(kv, ctx) {
   });
 
   // 首页 30s 轮询一次，每次要读 7 天 x 3 类 = 21 次 KV。
-  // 用 Cache API 缓存 20s，否则一个人开着页面就能把 10 万次/天读额度吃掉。
+  // 双层降读：
+  //   ① 结果缓存 40s（> 轮询间隔，隔一次轮询必命中一次）
+  //   ② 今天以外的 6 天用 kv.get cacheTtl:60（CF 边缘缓存命中不计读额度）；
+  //      今天的 3 个 key 保持直读 —— flushStats 刚写完就要读，用边缘缓存反而会
+  //      把刚落盘的增量藏起来，今天的数据延迟最多 15s（内存聚合窗口）
+  // 否则一个人开着页面就能把 10 万次/天读额度吃掉。
   const cacheKey = new Request("https://stats.cache.internal/v2");
-  const { hit } = await cacheLookup(cacheKey, 20);
-  if (hit) return cacheHitResponse(hit, "HIT", 20);
+  const { hit } = await cacheLookup(cacheKey, 40);
+  if (hit) return cacheHitResponse(hit, "HIT", 40);
 
   try {
     // 先把内存里未落盘的增量写下去，否则首页会少显示最近 15s 的数据
@@ -566,10 +589,12 @@ async function handleStatsApi(kv, ctx) {
     const pkgDays = [];
     for (let i = 0; i < STATS_RETENTION_DAYS; i++) {
       const d = dateStr(i);
+      // 今天直读（要看到刚 flush 的增量）；历史天走边缘缓存（不计读额度）
+      const readOpts = i === 0 ? undefined : { cacheTtl: 60 };
       const [rawDaily, rawImg, rawPkg] = await Promise.all([
-        kv.get(`stats:daily:${d}`),
-        kv.get(`stats:v2:img:${d}`),
-        kv.get(`stats:v2:pkg:${d}`),
+        kv.get(`stats:daily:${d}`, readOpts),
+        kv.get(`stats:v2:img:${d}`, readOpts),
+        kv.get(`stats:v2:pkg:${d}`, readOpts),
       ]);
       days.push(rawDaily ? { date: d, ...JSON.parse(rawDaily) } : {
         date: d, total: 0, pulls: 0, byPlatform: {}, byEvent: {}, errors: 0, rateLimited: 0,
@@ -637,8 +662,8 @@ async function handleStatsApi(kv, ctx) {
     };
 
     const body = JSON.stringify(payload);
-    const headers = { "Content-Type": "application/json", "Cache-Control": "public, max-age=20" };
-    storeInCache(ctx, cacheKey, body, headers, 20, "stats");
+    const headers = { "Content-Type": "application/json", "Cache-Control": "public, max-age=40" };
+    storeInCache(ctx, cacheKey, body, headers, 40, "stats");
     return new Response(body, { headers });
   } catch (e) {
     return new Response(JSON.stringify({ error: e.message }), {
@@ -729,7 +754,7 @@ function normalizeDockerhubPath(path) {
 }
 
 // 根据请求路径提取有意义的日志/统计字段
-function buildLog(config, host, path, method, status, ms, rateLimitedCount) {
+function buildLog(config, host, path, method, status, ms, rateLimitedCount, backend) {
   // name 是配置表的 key（dockerhub/ghcr/gcr/gar/quay/npm/pypi/github），比 type 更精确
   const base = { ts: new Date().toISOString(), platform: config.name || config.type, host, method, status, ms };
   if (rateLimitedCount) base.rateLimited = rateLimitedCount;
@@ -747,7 +772,9 @@ function buildLog(config, host, path, method, status, ms, rateLimitedCount) {
       }
       // tag 形式（latest / alpine / 3.19 等）才是真正的一次用户 pull
       const failed = status >= 400;
-      return { ...base, event: "manifest", image, ref, failed };
+      const entry = { ...base, event: "manifest", image, ref, failed };
+      if (backend) entry.backend = backend;
+      return entry;
     }
     const blob = path.match(/^\/v2\/(.+)\/blobs\/(sha256:[a-f0-9]+)/);
     if (blob) {
@@ -1293,7 +1320,14 @@ async function handleDockerToken(request, url, config, env) {
 //   curl 'https://docker.51ac.cc/api/diag?repo=library/nginx&blob=sha256:xxx'
 //   这个很重要：镜像类上游会按“请求方地理位置”返回不同 CDN，Worker 在海外拿到的
 //   可能是指向 CloudFront 的地址（国内不可用），而客户端直接问却是另一个 CDN。
-async function handleDiagApi(url, env) {
+async function handleDiagApi(url, env, ctx) {
+  // 探测会真实打上游（每次调用消耗 1 次 Docker Hub 账号额度，200 次/6h），
+  // 且首页状态灯会自动拉取 —— 结果缓存 300s，同一时段反复看不重复烧额度。
+  // repo/blob 参数不同的探测分开缓存。
+  const diagKey = new Request(`https://diag.cache.internal${url.pathname}${url.search}`);
+  const { hit } = await cacheLookup(diagKey, 300);
+  if (hit) return cacheHitResponse(hit, "HIT", 300);
+
   const repo = url.searchParams.get("repo") || "library/hello-world";
   const blobDigest = url.searchParams.get("blob");
   const accept = "application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json";
@@ -1347,7 +1381,7 @@ async function handleDiagApi(url, env) {
     results.push(row);
   }
 
-  return new Response(JSON.stringify({
+  const body = JSON.stringify({
     ts: new Date().toISOString(),
     repo,
     blobDigest: blobDigest || null,
@@ -1356,9 +1390,10 @@ async function handleDiagApi(url, env) {
     blobOverride: (env && env.BLOB_UPSTREAMS) || null,
     proxyBlobs: String((env && env.PROXY_BLOBS) || "") === "true",
     upstreams: results,
-  }, null, 2), {
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-  });
+  }, null, 2);
+  const headers = { "Content-Type": "application/json", "Cache-Control": "public, max-age=300" };
+  if (ctx) storeInCache(ctx, diagKey, body, headers, 300, "diag");
+  return new Response(body, { headers });
 }
 
 // ═══════════════════════════════════════════════════════
@@ -1603,7 +1638,7 @@ function dropStaleBodyHeaders(headers) {
 // ⑩ 首页（含实时统计面板）
 // ═══════════════════════════════════════════════════════
 
-async function renderHomePage(selfHost, kv) {
+async function renderHomePage(selfHost) {
   // 从当前访问的 host 推断根域名，自动适配任意部署域名
   // 例：docker.example.com → rootDomain = example.com
   // 例：universal-mirror-proxy.xxx.workers.dev → 直接用 selfHost 作为单域名模式
@@ -1690,7 +1725,7 @@ code{background:var(--code-bg);border:1px solid var(--border);border-radius:4px;
 
   <!-- 统计面板 -->
   <div class="stats-panel">
-    <h2><span class="status-dot"></span>拉取统计 <span style="font-size:.75rem;color:var(--muted);font-weight:400" id="update-time"></span>
+    <h2><span class="status-dot" id="health-dot" title="上游健康加载中…"></span>拉取统计 <span style="font-size:.75rem;color:var(--muted);font-weight:400" id="update-time"></span><span id="upstream-dots" style="margin-left:.5rem"></span>
       <a href="/api/diag" style="margin-left:auto;font-size:.72rem;font-weight:400;color:var(--accent);text-decoration:none">上游健康诊断 →</a></h2>
     <div id="stats-content"><p class="loading">加载统计数据…</p></div>
   </div>
@@ -1704,7 +1739,7 @@ code{background:var(--code-bg);border:1px solid var(--border);border-radius:4px;
 }
 sudo systemctl daemon-reload && sudo systemctl restart docker
 docker pull nginx:latest</pre>
-    <p class="note">直接 pull：<code>docker pull ${D.docker}/library/nginx:latest</code></p>
+    <p class="note">直接 pull（短名已支持，<code>library/</code> 前缀可省）：<code>docker pull ${D.docker}/nginx:latest</code>，全名写法 <code>${D.docker}/library/nginx:latest</code> 同样可用，两者共享缓存与统计。</p>
   </div>
   <div class="section">
     <h2>📦 GHCR / GCR / GAR / Quay <span class="badge">OCI</span></h2>
@@ -1748,7 +1783,7 @@ https://${D.github}/owner/repo/archive/refs/heads/main.zip</pre>
 </div>
 
 <script>
-const PLATFORM_COLORS = {dockerhub:'#5b8af5',docker:'#5b8af5',npm:'#f59e0b',pypi:'#4ade80',github:'#f472b6',ghcr:'#818cf8',gcr:'#34d399',gar:'#fb923c',quay:'#a78bfa'};
+const PLATFORM_COLORS = {dockerhub:'#5b8af5',docker:'#5b8af5',npm:'#f59e0b',pypi:'#4ade80',github:'#f472b6',ghcr:'#818cf8',gcr:'#34d399',gar:'#fb923c',quay:'#a78bfa',daocloud:'#22d3ee','1ms':'#a3e635',ghproxy:'#e879f9'};
 const PLATFORM_LABEL = {dockerhub:'Docker Hub',docker:'Docker Hub',npm:'npm',pypi:'PyPI',github:'GitHub',ghcr:'GHCR',gcr:'GCR',gar:'GAR',quay:'Quay'};
 
 async function loadStats() {
@@ -1775,6 +1810,29 @@ function ago(iso) {
 let lastStats = null;
 let imgView = 'today';
 function setImgView(v) { imgView = v; if (lastStats) renderStats(lastStats); }
+let beView = 'today';
+function setBeView(v) { beView = v; if (lastStats) renderStats(lastStats); }
+let pkgView = 'today';
+function setPkgView(v) { pkgView = v; if (lastStats) renderStats(lastStats); }
+
+// 上游健康状态灯：数据来自 /api/diag（服务端缓存 300s，不重复烧账号额度）
+async function loadDiag() {
+  try {
+    const r = await fetch('/api/diag');
+    const d = await r.json();
+    if (!d.upstreams) return;
+    const name = {dockerhub:'Docker Hub(官方)',daocloud:'DaoCloud','1ms':'1ms',ghproxy:'gh-proxy'};
+    const dots = d.upstreams.map(u => {
+      const c = u.ok ? 'var(--accent2)' : 'var(--danger)';
+      const st = u.ok ? '正常' : ('异常' + (u.status ? ' (' + u.status + ')' : '') + (u.cooldownSec ? ' · 冷却中' : ''));
+      return \`<span title="\${name[u.upstream]||u.upstream}: \${st}" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:\${c};margin-left:5px;vertical-align:middle"></span>\`;
+    }).join('');
+    document.getElementById('upstream-dots').innerHTML = dots;
+    const allOk = d.upstreams.every(u => u.ok);
+    const dot = document.getElementById('health-dot');
+    if (dot) dot.style.background = allOk ? 'var(--accent2)' : 'var(--warn)';
+  } catch(e) { /* 状态灯失败不影响主面板 */ }
+}
 
 function renderStats(data) {
   lastStats = data;
@@ -1818,6 +1876,27 @@ function renderStats(data) {
 
   const warn = v => v > 0 ? 'var(--warn)' : 'var(--accent2)';
 
+  // 回源后端分布（仅真实回源；今日取 today.byBackend，7 天合并 days[].byBackend）
+  const beTotals = {};
+  const beDays = beView === '7d' ? days : days.slice(0, 1);
+  beDays.forEach(d => Object.entries(d.byBackend || {}).forEach(([k, v]) => { beTotals[k] = (beTotals[k]||0)+v; }));
+  const maxBe = Math.max(...Object.values(beTotals), 1);
+  const BE_NAME = {dockerhub:'Docker Hub(官方)',daocloud:'DaoCloud','1ms':'1ms',ghproxy:'gh-proxy'};
+  const beRows = Object.entries(beTotals).sort((a,b)=>b[1]-a[1]).map(([k,v]) => {
+    const pct = Math.round((v/maxBe)*100);
+    return \`<div class="bar-row"><span class="bar-label" title="\${k}">\${BE_NAME[k]||k}</span><div class="bar-track"><div class="bar-fill" style="width:\${pct}%;background:\${PLATFORM_COLORS[k]||'var(--accent)'}"></div></div><span class="bar-num">\${v}</span></div>\`;
+  }).join('') || '<p style="font-size:.8rem;color:var(--muted)">暂无回源（全被缓存命中）</p>';
+
+  // 包下载（npm / PyPI）
+  const pkgSource = pkgView === '7d' ? (data.packages7d || []) : (t.packages || []);
+  const maxPkg = Math.max(...pkgSource.map(p => p.total||0), 1);
+  const pkgRows = pkgSource.slice(0, 8).map(p => {
+    const pct = Math.round(((p.total||0)/maxPkg)*100);
+    const color = PLATFORM_COLORS[p.platform] || 'var(--accent)';
+    const failBadge = p.failed ? \`<span style="color:var(--danger);font-size:.72rem;margin-left:4px" title="失败 \${p.failed} 次">✕\${p.failed}</span>\` : '';
+    return \`<div class="bar-row"><span class="bar-label" title="\${p.platform}:\${p.package}">\${p.package}\${failBadge}</span><div class="bar-track"><div class="bar-fill" style="width:\${pct}%;background:\${color}"></div></div><span class="bar-num">\${p.total}</span></div>\`;
+  }).join('') || '<p style="font-size:.8rem;color:var(--muted)">暂无数据</p>';
+
   document.getElementById('stats-content').innerHTML = \`
     <div class="kpi-row">
       <div class="kpi"><div class="kpi-val">\${t.pulls||0}</div><div class="kpi-label">今日镜像拉取</div></div>
@@ -1857,14 +1936,40 @@ function renderStats(data) {
         \${recentRows}
       </div>
     </div>
+    <div class="chart-row">
+      <div class="chart-box">
+        <div class="chart-title">回源后端分布（仅真实回源）
+          <span class="seg">
+            <button class="\${beView==='today'?'on':''}" onclick="setBeView('today')">今日</button>
+            <button class="\${beView==='7d'?'on':''}" onclick="setBeView('7d')">近7天</button>
+          </span>
+        </div>
+        \${beRows}
+      </div>
+      <div class="chart-box">
+        <div class="chart-title">包下载 Top（npm / PyPI）
+          <span class="seg">
+            <button class="\${pkgView==='today'?'on':''}" onclick="setPkgView('today')">今日</button>
+            <button class="\${pkgView==='7d'?'on':''}" onclick="setPkgView('7d')">近7天</button>
+          </span>
+        </div>
+        \${pkgRows}
+      </div>
+    </div>
     <p style="font-size:.72rem;color:var(--muted);margin-top:.2rem">统计按天分桶，仅保留近 \${data.retentionDays||7} 天，过期自动清除 · 每 30 秒刷新</p>
   \`;
 }
 
 loadStats();
+loadDiag();
 setInterval(loadStats, 30000); // 每30秒刷新
+setInterval(loadDiag, 300000); // 状态灯每5分钟刷新（与服务端 diag 缓存同周期）
 </script>
 </body>
 </html>`;
-  return new Response(html, { headers: { "Content-Type": "text/html;charset=utf-8" } });
+  return new Response(html, { headers: {
+    "Content-Type": "text/html;charset=utf-8",
+    // 纯静态生成（统计由页面自己 fetch /api/data），边缘缓存 60s 省重复渲染
+    "Cache-Control": "public, max-age=60",
+  } });
 }
