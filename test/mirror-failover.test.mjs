@@ -77,6 +77,8 @@ const CDN = {
   "docker.m.daocloud.io": "https://image-mirror.r2.daocloud.vip/data?sig=abc",
   "docker.1ms.run": "https://1ms-cdn.example.com/blob",
 };
+// 故障转移链上的全部 registry 上游 host（含新增的 gh-proxy）
+const ALL_HOSTS = [...Object.keys(CHALLENGES), "gh-proxy.com"];
 
 // 三个 registry 上游行为一致（token 值 / CDN 地址不同）
 function registryResponse(host, url, headers, init) {
@@ -126,6 +128,15 @@ globalThis.fetch = async (input, init = {}) => {
     }
     case "raw.githubusercontent.com":
       return new Response("RAW-FILE\n", { status: 200, headers: { "Content-Type": "text/plain", "Content-Length": "9" } });
+    case "gh-proxy.com":
+      // 真实行为：公开镜像匿名直接 200（无 challenge、不需 token）；blob 也直接 200 给内容（不 302）
+      if (url.includes("/blobs/")) {
+        return new Response("BLOBDATA", { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+      }
+      return new Response(MANIFEST, {
+        status: 200,
+        headers: { "Content-Type": "application/vnd.oci.image.index.v1+json", "Docker-Content-Digest": "sha256:gh-proxy.com" },
+      });
     case "github.com":
       if (url.includes("/releases/download/")) {
         return new Response(null, { status: 302, headers: { Location: "https://release-assets.githubusercontent.com/x" } });
@@ -213,18 +224,18 @@ await test("冷却状态跨 isolate 共享（新 isolate 不会重复撞 429）"
 });
 
 await test("全部上游 429 且无缓存 → 透传 429 + 说明原因", async () => {
-  for (const h of Object.keys(CHALLENGES)) modes[h] = "ratelimited";
+  for (const h of ALL_HOSTS) modes[h] = "ratelimited";
   const r = await req("/v2/library/alpine/manifests/latest", { headers: { Accept: ACC } });
   assert.equal(r.status, 429);
   assert.equal(r.headers.get("x-mirror-error"), "all-upstreams-failed");
   assert.match(r.headers.get("x-mirror-cooldown") || "", /dockerhub:600s/);
   assert.equal(r.headers.get("ratelimit-remaining"), "0;w=3600", "上游限流头要保留，方便排查");
-  assert.equal(r.headers.get("x-mirror-ratelimited"), "dockerhub,daocloud,1ms", "要记录是哪些上游限流了我们");
+  assert.equal(r.headers.get("x-mirror-ratelimited"), "dockerhub,daocloud,1ms,ghproxy", "要记录是哪些上游限流了我们");
   assert.match(await r.text(), /TOOMANYREQUESTS/);
 });
 
 await test("全部上游不可达 → 502", async () => {
-  for (const h of Object.keys(CHALLENGES)) modes[h] = "neterror";
+  for (const h of ALL_HOSTS) modes[h] = "neterror";
   const r = await req("/v2/library/alpine/manifests/latest", { headers: { Accept: ACC } });
   assert.equal(r.status, 502);
 });
@@ -275,6 +286,7 @@ await test("tag 过期 + 全上游限流 → 用旧缓存兜底(STALE)", async (
   ageCacheEntries(3600);
   modes["docker.m.daocloud.io"] = "ratelimited";
   modes["docker.1ms.run"] = "ratelimited";
+  modes["gh-proxy.com"] = "ratelimited";
   const r = await req("/v2/library/nginx/manifests/1.25", { headers: { Accept: ACC } });
   assert.equal(r.status, 200, "应拿到旧缓存而不是 429");
   assert.equal(r.headers.get("x-mirror-cache"), "STALE");
@@ -381,13 +393,87 @@ await test("401 → 自己申请 token 重试（客户端未带 token）", async
   assert.ok(calls.some((c) => c.host === "auth.docker.io"));
 });
 
+console.log("\n【短名规范化（library/）与 401 故障转移】");
+await test("短名 manifest：/v2/nginx/... 上游收到 library/ 前缀路径", async () => {
+  const r = await req("/v2/nginx/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-mirror-upstream"), "dockerhub");
+  const up = calls.find((c) => c.host === "registry-1.docker.io" && c.url.includes("/manifests/"));
+  assert.ok(up.url.includes("/v2/library/nginx/manifests/latest"), "上游路径应带 library/ 前缀，实际: " + up.url);
+});
+
+await test("短名 blob 同样带 library/ 前缀", async () => {
+  const r = await req("/v2/nginx/blobs/sha256:deadbeef");
+  assert.equal(r.status, 302);
+  const up = calls.find((c) => c.host === "registry-1.docker.io" && c.url.includes("/blobs/"));
+  assert.ok(up.url.includes("/v2/library/nginx/blobs/"), "实际: " + up.url);
+});
+
+await test("已带命名空间的 repo 不被二次加前缀", async () => {
+  const r = await req("/v2/myuser/myimage/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 200);
+  const up = calls.find((c) => c.host === "registry-1.docker.io" && c.url.includes("/manifests/"));
+  assert.ok(up.url.includes("/v2/myuser/myimage/manifests/latest"), "实际: " + up.url);
+  assert.ok(!up.url.includes("/library/"), "不该加 library/ 前缀");
+});
+
+await test("短名与 library 全名共享同一份缓存", async () => {
+  const r1 = await req("/v2/redis/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r1.status, 200);
+  const r2 = await req("/v2/library/redis/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r2.headers.get("x-mirror-cache"), "HIT", "两种写法应命中同一缓存键");
+});
+
+await test("/token 短名 scope 规范化为 library/<repo>", async () => {
+  const r = await req("/token?service=registry.docker.io&scope=repository:nginx:pull");
+  assert.equal(r.status, 200);
+  const decoded = decodeURIComponent(calls[0].url);
+  assert.ok(decoded.includes("scope=repository:library/nginx:pull"), "上游应收到规范化 scope，实际: " + decoded);
+});
+
+await test("/token 带命名空间的 scope 不被改写", async () => {
+  const r = await req("/token?service=registry.docker.io&scope=repository:foo/bar:pull");
+  assert.equal(r.status, 200);
+  const decoded = decodeURIComponent(calls[0].url);
+  assert.ok(decoded.includes("scope=repository:foo/bar:pull"), "实际: " + decoded);
+  assert.ok(!decoded.includes("library/foo"), "不该改写带命名空间的 scope");
+});
+
+await test("前三上游全挂 → gh-proxy 最后兜底（匿名 200，不带任何凭证）", async () => {
+  modes["registry-1.docker.io"] = "ratelimited";
+  modes["docker.m.daocloud.io"] = "servererror";
+  modes["docker.1ms.run"] = "neterror";
+  const r = await req("/v2/library/nginx/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("x-mirror-upstream"), "ghproxy");
+  const toGh = calls.filter((c) => c.host === "gh-proxy.com");
+  assert.ok(toGh.length > 0, "应打到 gh-proxy");
+  assert.ok(toGh.every((c) => !c.auth), "绝不能把任何 Authorization（含客户端/账号 token）发给第三方代理");
+});
+
+await test("primary token 重试后仍 401 → 故障转移到 daocloud（不是直接透传）", async () => {
+  modes["registry-1.docker.io"] = "forbidden-401";
+  const r = await req("/v2/library/nginx/manifests/latest", { headers: { Accept: ACC } });
+  assert.equal(r.status, 200, "应由镜像上游接管而不是把 401 透传给客户端");
+  assert.equal(r.headers.get("x-mirror-upstream"), "daocloud");
+  assert.ok(calls.some((c) => c.host === "auth.docker.io"), "换上游前应先试过自己的 token 重试");
+});
+
+await test("统计：短名 pull 与 library 全名合并到同一行", async () => {
+  await req("/v2/alpine/manifests/latest", { headers: { Accept: ACC } }, "docker.51ac.cc", { MIRROR_STATS: kv });
+  const today = new Date().toISOString().slice(0, 10);
+  const data = JSON.parse(kvStore.get(`stats:v2:img:${today}`));
+  assert.ok(data["library/alpine"], "短名应计入 library/alpine，实际 keys: " + Object.keys(data));
+  assert.ok(!data["alpine"], "不该产生不带前缀的独立行");
+});
+
 console.log("\n【/api/diag】");
 await test("diag 返回各上游状态 + 限流头", async () => {
   modes["registry-1.docker.io"] = "ratelimited";
   const r = await req("/api/diag");
   assert.equal(r.status, 200);
   const j = await r.json();
-  assert.equal(j.upstreams.length, 3);
+  assert.equal(j.upstreams.length, 4);
   const dh = j.upstreams.find((u) => u.upstream === "dockerhub");
   assert.equal(dh.status, 429);
   assert.equal(dh.ratelimit["docker-ratelimit-source"], "2a06:98c0:3600::");

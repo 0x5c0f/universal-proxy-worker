@@ -204,7 +204,7 @@ ratelimit-remaining: 0;w=3600
    - tag manifest → 缓存 5 分钟新鲜期，存 7 天
    - 上游依然 429 时，用旧缓存兜底（`x-mirror-cache: STALE`）—— 你看到的永远是镜像，不是 429
 2. **上游故障转移**
-   - manifest 默认顺序：`registry-1.docker.io` → `docker.m.daocloud.io` → `docker.1ms.run`
+   - manifest 默认顺序：`registry-1.docker.io` → `docker.m.daocloud.io` → `docker.1ms.run` → `gh-proxy.com`（仅最后兜底）
    - 命中 429/403/5xx/超时的上游进入冷却期（429 冷却 10 分钟）自动跳过；
      冷却状态写入 Cache API，同一个机房内的多个 isolate 共享，不会反复撞墙
    - 上游之间的 token 不通用，Worker 会自己解析 `WWW-Authenticate` 并申请 token

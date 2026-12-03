@@ -81,6 +81,16 @@ const REGISTRY_CONFIGS = {
         tokenUrl: "https://docker.1ms.run/openapi/v1/auth/token",
         service:  "docker.1ms.run",
       },
+      {
+        // 路径前缀型公开代理（真实地址 https://gh-proxy.com/docker/v2/...）。
+        // 实测：公开镜像匿名直接 200，无 challenge、无需 token；blob 也是 200 直接给内容
+        // （不 302，由它自己从 CloudFront 中转）。延迟：CF 出口 1~3s，仅作最后兜底。
+        // 注意：不配 envAuth —— 绝不能把 Docker Hub PAT 泄给第三方代理；
+        // 它的 401（仓库不存在时）challenge 直接指向 auth.docker.io，Worker 按 challenge 自己申请。
+        // 匿名额度按它的出口 IP 算（100/h），打光会 429 → 走冷却自动跳过，不影响前面的上游。
+        name: "ghproxy",
+        registry: "https://gh-proxy.com/docker",
+      },
     ],
     // ── blob（镜像层）取源 ──────────────────────────────
     // 这里结论是实测出来的，过程很反直觉，别想当然：
@@ -708,6 +718,16 @@ function isJunkPath(pathname) {
   return JUNK_PATH_PREFIXES.some((prefix) => p.startsWith(prefix));
 }
 
+// Docker Hub 官方镜像协议约定：单段 repo 等价于 library/<repo>。
+// docker pull docker.51ac.cc/nginx 会请求 /v2/nginx/...，但官方 registry 只服务
+// /v2/library/nginx/...，且 auth.docker.io 对 repository:nginx:pull 这种无前缀 scope
+// 一律签发 access=[] 的空 token（客户端表现为 insufficient_scope →
+// "pull access denied for docker.51ac.cc/nginx"）。在 dockerhub 平台统一规范化，
+// 短名与 library 全名行为、缓存、统计全部一致。
+function normalizeDockerhubPath(path) {
+  return path.replace(/^\/v2\/([^/:]+)\/(manifests|blobs)\//, "/v2/library/$1/$2/");
+}
+
 // 根据请求路径提取有意义的日志/统计字段
 function buildLog(config, host, path, method, status, ms, rateLimitedCount) {
   // name 是配置表的 key（dockerhub/ghcr/gcr/gar/quay/npm/pypi/github），比 type 更精确
@@ -715,6 +735,8 @@ function buildLog(config, host, path, method, status, ms, rateLimitedCount) {
   if (rateLimitedCount) base.rateLimited = rateLimitedCount;
 
   if (config.type === "docker") {
+    // 短名 pull（/v2/nginx）与全名（/v2/library/nginx）合并计数，避免同一镜像拆成两行
+    if (config.name === "dockerhub") path = normalizeDockerhubPath(path);
     const mani = path.match(/^\/v2\/(.+)\/manifests\/([^?]+)/);
     if (mani) {
       const ref = mani[2];
@@ -825,7 +847,7 @@ function markCooldown(up, ms, reason, ctx) {
 }
 
 // 解析取源顺序：
-//   默认：dockerhub → daocloud → 1ms（manifest 和 blob 一致）
+//   默认：dockerhub → daocloud → 1ms → ghproxy（manifest 和 blob 一致，gh-proxy 仅最后兜底）
 //   可用环境变量覆盖（严格模式，只试列表里的）：
 //     DOCKERHUB_UPSTREAMS / BLOB_UPSTREAMS（逗号分隔的 name 或 host）
 function resolveUpstreamList(config, env, kind) {
@@ -934,8 +956,9 @@ function normalizeAccept(accept) {
   return (accept || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).sort().join(",");
 }
 
-function manifestCacheKey(url, accept) {
-  return new Request(`https://manifest.cache.internal${url.pathname}?a=${hashString(normalizeAccept(accept))}`);
+// path：已规范化的完整请求路径（含子路径前缀），短名/library 全名归一到同一键
+function manifestCacheKey(path, accept) {
+  return new Request(`https://manifest.cache.internal${path}?a=${hashString(normalizeAccept(accept))}`);
 }
 
 function metadataCacheKey(kind, url, accept) {
@@ -1066,7 +1089,11 @@ async function handleDocker(request, url, strippedPath, config, selfHost, env, c
     return new Response("Docker proxy: invalid path", { status: 400 });
   }
 
-  const matched = strippedPath.match(/^\/v2\/(.+?)\/(manifests|blobs)\/([^/]+)$/);
+  // Docker Hub 平台：单段 repo 规范化为 library/<repo>（官方只服务带前缀的路径，
+  // 且对无前缀 scope 签发空 access token，见 normalizeDockerhubPath 注释）
+  const upstreamPath = config.name === "dockerhub" ? normalizeDockerhubPath(strippedPath) : strippedPath;
+
+  const matched = upstreamPath.match(/^\/v2\/(.+?)\/(manifests|blobs)\/([^/]+)$/);
   const repo = matched ? matched[1] : null;
   const kind = matched ? matched[2] : null;
   const ref = matched ? matched[3] : null;
@@ -1081,7 +1108,9 @@ async function handleDocker(request, url, strippedPath, config, selfHost, env, c
   let cacheKey = null;
   let staleCopy = null;
   if (cacheable) {
-    cacheKey = manifestCacheKey(url, request.headers.get("Accept"));
+    // 缓存键用规范化后的路径：docker.51ac.cc/nginx 与 /library/nginx 共享同一份缓存
+    const prefixLen = url.pathname.length - strippedPath.length;
+    cacheKey = manifestCacheKey(url.pathname.slice(0, prefixLen) + upstreamPath, request.headers.get("Accept"));
     const cached = await cacheMatch(cacheKey);
     if (cached) {
       const ageSec = (Date.now() - Number(cached.headers.get("x-mirror-stored-at") || 0)) / 1000;
@@ -1112,7 +1141,7 @@ async function handleDocker(request, url, strippedPath, config, selfHost, env, c
     const headers = buildUpstreamHeaders(request.headers, up, clientAuth);
     let resp;
     try {
-      resp = await dockerFetch(up, strippedPath, url.search, request, headers, {
+      resp = await dockerFetch(up, upstreamPath, url.search, request, headers, {
         manualRedirect: isBlob && !proxyBlobs,
         identityEncoding: isManifest || proxyBlobs,
         timeoutMs: isManifest ? UPSTREAM_TIMEOUT_MS.manifest : UPSTREAM_TIMEOUT_MS.blobRedirect,
@@ -1131,7 +1160,7 @@ async function handleDocker(request, url, strippedPath, config, selfHost, env, c
         const retryHeaders = new Headers(headers);
         retryHeaders.set("Authorization", "Bearer " + token);
         try {
-          const retry = await dockerFetch(up, strippedPath, url.search, request, retryHeaders, {
+          const retry = await dockerFetch(up, upstreamPath, url.search, request, retryHeaders, {
             manualRedirect: isBlob && !proxyBlobs,
             identityEncoding: isManifest || proxyBlobs,
             timeoutMs: isManifest ? UPSTREAM_TIMEOUT_MS.manifest : UPSTREAM_TIMEOUT_MS.blobRedirect,
@@ -1152,8 +1181,12 @@ async function handleDocker(request, url, strippedPath, config, selfHost, env, c
       continue;
     }
     // 404 可能只是这个镜像上游没同步，继续试下一个；
-    // blob 的 401 同理（镜像可能拒绝代理某个仓库），而 blob 是内容寻址的，换源无风险
-    if (list.length > 1 && (resp.status === 404 || (isBlob && resp.status === 401))) {
+    // 401 在“Worker 自己的 token 重试后仍失败”时也换上游：典型是上游对无
+    // library 前缀的 scope 签发 access=[] 空 token（insufficient_scope），
+    // 而镜像上游能正常处理 —— 不换就只能把 401 透传给客户端导致 pull 失败。
+    // blob 的 401 同理（镜像可能拒绝代理某个仓库），而 blob 是内容寻址的，换源无风险。
+    // （repo 为空的 401 是 /v2/ 挑战响应，必须原样透传，不参与轮换）
+    if (list.length > 1 && (resp.status === 404 || (resp.status === 401 && repo))) {
       firstError = firstError || resp;
       continue;
     }
@@ -1197,6 +1230,10 @@ async function handleDocker(request, url, strippedPath, config, selfHost, env, c
     headers.set("x-mirror-cache", "MISS");
     headers.set("x-mirror-error", "all-upstreams-failed");
     headers.set("x-mirror-cooldown", list.map((u) => `${u.name}:${Math.round(cooldownRemaining(u) / 1000)}s`).join(","));
+    // firstError 是 401 时，WWW-Authenticate 的 realm 必须指回自己的 /token，
+    // 否则客户端会拿着上游 realm 直连 auth.docker.io（绕过账号提额与 scope 规范化）
+    const wwwAuth = firstError.headers.get("WWW-Authenticate");
+    if (wwwAuth) headers.set("WWW-Authenticate", wwwAuth.replace(/realm="https?:\/\/[^"]+"/i, `realm="https://${selfHost}/token"`));
     return finish(new Response(firstError.body, { status: firstError.status, statusText: firstError.statusText, headers }));
   }
   return new Response("No upstream available", { status: 502 });
@@ -1219,6 +1256,18 @@ async function handleDockerToken(request, url, config, env) {
   try { target = new URL(tokenUrl); } catch (_) { return new Response("Docker proxy: bad token endpoint", { status: 502 }); }
   for (const [k, v] of url.searchParams) if (!target.searchParams.has(k)) target.searchParams.set(k, v);
   if (!target.searchParams.has("service") && primary.service) target.searchParams.set("service", primary.service);
+
+  // Docker Hub：客户端可能用短名 scope（repository:nginx:pull）申请 token，
+  // 而 auth.docker.io 对无 library 前缀的 scope 一律签发 access=[] 的空 token，
+  // 客户端拿着它请求 manifest 会得到 insufficient_scope → "pull access denied"。
+  // 单段 repo 在 docker.io 语义里就等于 library/<repo>，规范化后再向上游申请。
+  if (config.name === "dockerhub" && target.searchParams.has("scope")) {
+    const scopes = target.searchParams.getAll("scope").map((s) =>
+      s.replace(/repository:([^/:()\s]+):/g, (m, name) => `repository:library/${name}:`)
+    );
+    target.searchParams.delete("scope");
+    for (const s of scopes) target.searchParams.append("scope", s);
+  }
 
   const headers = sanitizeRequestHeaders(request.headers, target.host);
   // 配了 Docker Hub 账号就把匿名请求升级成账号请求：
